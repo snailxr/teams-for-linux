@@ -3,17 +3,33 @@ const TrayIconChooser = require("./trayIconChooser");
 class TrayIconRenderer {
   #lastRequestedCount;
   #updateSequence = 0;
+  #baseIconDataUrl = null;
 
   init(config, ipcRenderer) {
     this.ipcRenderer = ipcRenderer;
     this.config = config;
     const iconChooser = new TrayIconChooser(config);
     this.baseIcon = nativeImage.createFromPath(iconChooser.getFile());
+    // Defensive cache reset only; re-running init() is not otherwise safe
+    // (it would double-register the unread-count listener)
+    this.#baseIconDataUrl = null;
     this.iconSize = this.baseIcon.getSize();
     globalThis.addEventListener(
       "unread-count",
       this.updateActivityCount.bind(this),
     );
+    // Read the new path from the delta, not from this.config: preload's own
+    // config-changed listener registers after this one, so this.config still
+    // holds the previous value when we run.
+    ipcRenderer.on('config-changed', (_event, changes) => {
+      if ('appIcon' in changes && changes.appIcon !== this.config.appIcon) {
+        const chooser = new TrayIconChooser({ ...this.config, appIcon: changes.appIcon });
+        this.baseIcon = nativeImage.createFromPath(chooser.getFile());
+        this.iconSize = this.baseIcon.getSize();
+        this.#baseIconDataUrl = null;
+        this.#lastRequestedCount = undefined;
+      }
+    });
   }
 
   async updateActivityCount(event) {
@@ -83,16 +99,17 @@ class TrayIconRenderer {
   }
 
   render(newActivityCount) {
-    const IMAGE_PNG = "image/png";
     return new Promise((resolve) => {
       const canvas = document.createElement("canvas");
       canvas.height = 140;
       canvas.width = 140;
       const image = new Image();
       
-      const baseIconData = this.baseIcon.toDataURL(IMAGE_PNG);
+      // The data URL never changes for a given base icon, so encode it once
+      // instead of re-encoding on every render.
+      this.#baseIconDataUrl ??= this.baseIcon.toDataURL("image/png");
+      const baseIconData = this.#baseIconDataUrl;
       
-      // Add error handling for image loading
       image.onerror = () => {
         console.error("Failed to load base icon for tray rendering");
         resolve(baseIconData); // Fallback to base icon

@@ -1,7 +1,10 @@
 'use strict';
 
-const { describe, it } = require('node:test');
+const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 const { encode: cborEncode, decode: cborDecode } = require('cbor-x');
 const { base64urlEncode, base64urlDecode, generateClientDataJSON, sanitizeForFido2 } = require('../../app/webauthn/helpers');
 
@@ -20,34 +23,12 @@ function parseDevicePaths(stdout) {
 		.filter(Boolean);
 }
 
-/** Replicates parseAssertionOutput() for captured-stdout fixtures. */
-function parseAssertionOutput(stdout, rpId, allowCredentials, passedCredentialId) {
-	const lines = stdout.trim().split('\n');
-	const echoOffset = lines.length > 2 && lines[1] === rpId ? 2 : 0;
-	const dataLines = lines.slice(echoOffset);
-
-	if (dataLines.length < 2) {
-		throw new Error(`Expected at least 2 lines, got ${dataLines.length}`);
-	}
-
-	const authData = cborDecode(Buffer.from(dataLines[0], 'base64'));
-	const signature = Buffer.from(dataLines[1], 'base64');
-	let credentialId = passedCredentialId || null;
-	if (!credentialId) {
-		if (dataLines.length >= 3) {
-			credentialId = base64urlEncode(Buffer.from(dataLines[2], 'base64'));
-		} else if (allowCredentials?.length === 1) {
-			credentialId = allowCredentials[0].id;
-		} else {
-			throw new Error('No credential ID');
-		}
-	}
-	const userHandle = dataLines.length >= 4
-		? base64urlEncode(Buffer.from(dataLines[3], 'base64'))
-		: null;
-
-	return { authData, signature, credentialId, userHandle };
-}
+// The real implementations, not replicas: a replica edited in lockstep with
+// the code it copies cannot catch the code being wrong.
+const {
+	_parseAssertionOutput: parseAssertionOutput,
+	_buildAssertArgs: buildAssertArgs,
+} = require('../../app/webauthn/fido2Backend');
 
 /** Replicates the createCredential() stdout parsing logic. */
 function parseCredOutput(stdout, rpId) {
@@ -65,18 +46,6 @@ function parseCredOutput(stdout, rpId) {
 		signature: Buffer.from(dataLines[3], 'base64'),
 		x5c: dataLines.length >= 5 ? Buffer.from(dataLines[4], 'base64') : null,
 	};
-}
-
-/** Replicates the getAssertion() argument-building logic. */
-function buildAssertArgs(userVerification, hasAllowCredentials) {
-	const args = ['-G'];
-	if (!hasAllowCredentials) {
-		args.push('-r');
-	}
-	if (userVerification === 'required') {
-		args.push('-v');
-	}
-	return args;
 }
 
 /** Replicates buildCredArgs() from fido2Backend.js. */
@@ -167,6 +136,47 @@ describe('WebAuthn helpers - generateClientDataJSON', () => {
 		const json = generateClientDataJSON('webauthn.get', Buffer.from('x'), 'https://example.com');
 		assert.ok(Buffer.isBuffer(json));
 	});
+
+	// A ceremony relayed out of a login iframe signs the iframe's origin, with
+	// the top-level document recorded separately (#2828).
+	it('marks a ceremony cross-origin and records topOrigin when the frame differs', () => {
+		const json = generateClientDataJSON(
+			'webauthn.get',
+			Buffer.from('c'),
+			'https://login.live.com',
+			'https://login.microsoft.com'
+		);
+		const parsed = JSON.parse(json.toString('utf-8'));
+
+		assert.strictEqual(parsed.origin, 'https://login.live.com');
+		assert.strictEqual(parsed.crossOrigin, true);
+		assert.strictEqual(parsed.topOrigin, 'https://login.microsoft.com');
+	});
+
+	it('omits topOrigin and stays same-origin for a main-frame ceremony', () => {
+		const sameOrigin = generateClientDataJSON(
+			'webauthn.get',
+			Buffer.from('c'),
+			'https://login.microsoft.com',
+			'https://login.microsoft.com'
+		);
+		const parsed = JSON.parse(sameOrigin.toString('utf-8'));
+
+		assert.strictEqual(parsed.crossOrigin, false);
+		assert.ok(!('topOrigin' in parsed));
+		// Pinned to the exact pre-#2829 byte layout, so main-frame logins are
+		// untouched by construction, not by both calls drifting together.
+		assert.strictEqual(
+			sameOrigin.toString('utf-8'),
+			'{"type":"webauthn.get","challenge":"Yw","origin":"https://login.microsoft.com","crossOrigin":false}'
+		);
+		const withoutTopOrigin = generateClientDataJSON(
+			'webauthn.get',
+			Buffer.from('c'),
+			'https://login.microsoft.com'
+		);
+		assert.deepStrictEqual(sameOrigin, withoutTopOrigin);
+	});
 });
 
 describe('WebAuthn helpers - sanitizeForFido2', () => {
@@ -228,94 +238,128 @@ describe('WebAuthn fido2Backend - device path parsing', () => {
 // ─── fido2Backend.js - assertion output parsing ─────────────────────────────
 
 describe('WebAuthn fido2Backend - assertion output parsing', () => {
-	it('parses resident assertion with echo offset (rlavriv fido2-tools 1.16.0)', () => {
-		// Captured from rlavriv's test script output (without -h, with -r)
+	it('parses a resident assertion with echo offset, reading the final line as the user id (rlavriv fido2-tools 1.16.0)', () => {
+		// Captured from rlavriv's test script output (without -h, with -r).
+		// Per fido2-assert(1) OUTPUT FORMAT the lines are: echoed clientDataHash,
+		// echoed rpId, authData, signature, and the user id when the credential
+		// is resident. No credential id is ever printed.
 		const stdout = [
 			'7nISPgbSl7qCoiFCvPYPUgUuOrf+ZG6yXdIKcCXY6vU=',       // echoed clientDataHash
 			'login.microsoft.com',                                    // echoed rpId
 			'WCU1bJ7UoJMhuWlfHq+RggPxtV9onaYfvJYYTBV92mgMgQUAAAA/', // authData
 			'MEUCIQDKkAXNUi3UU9edMr1+ag5/kFrsoFP8btYu63fEUJEjMAIgX63DiInGGuKk1+Gr3IxRpUh80YT3wPugS8tELPzr1Bg=', // signature
-			'T0Y60HIbtJ9OJkyKaflJ82fJHV7PVuL8814yAhxxzf/7gmgar/d6JnVQa3lk9VjY5ilM', // credentialId
+			'T0Y60HIbtJ9OJkyKaflJ82fJHV7PVuL8814yAhxxzf/7gmgar/d6JnVQa3lk9VjY5ilM', // user id
 		].join('\n');
 
-		const result = parseAssertionOutput(stdout, 'login.microsoft.com', []);
+		const result = parseAssertionOutput(stdout, { rpId: 'login.microsoft.com' }, Buffer.from('{}'), 'enumerated-cred-id');
 
-		// Echo offset should be 2 (first two lines are echoed input)
 		// After CBOR decode, the 39-byte CBOR wrapper yields a 37-byte authData payload
-		assert.strictEqual(result.authData.length, 37, 'authData should be 37 bytes after CBOR decode');
-		assert.ok(result.signature.length > 0, 'signature should not be empty');
-		assert.ok(result.credentialId.length > 0, 'credentialId should be present');
-		// credentialId should be base64url-encoded
-		assert.ok(!result.credentialId.includes('+'));
-		assert.ok(!result.credentialId.includes('/'));
+		assert.strictEqual(base64urlDecode(result.authenticatorData).length, 37, 'authData should be 37 bytes after CBOR decode');
+		assert.ok(base64urlDecode(result.signature).length > 0, 'signature should not be empty');
+		assert.strictEqual(result.credentialId, 'enumerated-cred-id');
+		assert.strictEqual(result.rawId, 'enumerated-cred-id');
+		assert.ok(result.userHandle.length > 0, 'userHandle should be present');
+		// userHandle should be base64url-encoded
+		assert.ok(!result.userHandle.includes('+'));
+		assert.ok(!result.userHandle.includes('/'));
 	});
 
-	it('parses assertion without echo offset', () => {
+	it('parses a non-resident assertion without echo offset and without a user id line', () => {
 		// Some fido2-tools versions don't echo input back
 		const stdout = [
 			'WCU1bJ7UoJMhuWlfHq+RggPxtV9onaYfvJYYTBV92mgMgQUAAAA/', // authData
 			'MEUCIQDKkAXNUi3UU9edMr1+ag5/kFrsoFP8btYu63fEUJEjMAIgX63DiInGGuKk1+Gr3IxRpUh80YT3wPugS8tELPzr1Bg=', // signature
 		].join('\n');
 
-		const result = parseAssertionOutput(stdout, 'login.microsoft.com', [
-			{ id: 'test-cred-id', type: 'public-key' },
-		]);
+		const result = parseAssertionOutput(stdout, { rpId: 'login.microsoft.com' }, Buffer.from('{}'), 'test-cred-id');
 
-		assert.strictEqual(result.authData.length, 37);
-		assert.ok(result.signature.length > 0);
-		// With only 2 lines and single allowCredential, falls back to provided ID
+		assert.strictEqual(base64urlDecode(result.authenticatorData).length, 37);
+		assert.ok(base64urlDecode(result.signature).length > 0);
 		assert.strictEqual(result.credentialId, 'test-cred-id');
 		assert.strictEqual(result.userHandle, null);
 	});
 
-	it('parses full resident assertion with userHandle (rlavriv output)', () => {
-		const stdout = [
-			'7nISPgbSl7qCoiFCvPYPUgUuOrf+ZG6yXdIKcCXY6vU=',
-			'login.microsoft.com',
-			'WCU1bJ7UoJMhuWlfHq+RggPxtV9onaYfvJYYTBV92mgMgQUAAAA/',
-			'MEUCIQDKkAXNUi3UU9edMr1+ag5/kFrsoFP8btYu63fEUJEjMAIgX63DiInGGuKk1+Gr3IxRpUh80YT3wPugS8tELPzr1Bg=',
-			'T0Y60HIbtJ9OJkyKaflJ82fJHV7PVuL8814yAhxxzf/7gmgar/d6JnVQa3lk9VjY5ilM',
-			'fxEoxorlyfCKJ5o2h+R5OGHzYtLXybXCNm9MMhw9Ubw=',  // userHandle
-		].join('\n');
-
-		const result = parseAssertionOutput(stdout, 'login.microsoft.com', []);
-		assert.ok(result.userHandle !== null, 'userHandle should be present');
-		assert.ok(result.userHandle.length > 0);
-	});
-
 	it('throws when output has fewer than 2 data lines', () => {
 		assert.throws(
-			() => parseAssertionOutput('only-one-line\n', 'other.rp.id', []),
+			() => parseAssertionOutput('only-one-line\n', { rpId: 'other.rp.id' }, Buffer.from('{}'), 'cred-id'),
 			/Expected at least 2 lines/,
 		);
 	});
+});
 
-	it('throws when no credential ID and multiple allowCredentials', () => {
-		const stdout = [
-			cborEncode(Buffer.from([0x00, 0x01, 0x02])).toString('base64'), // valid CBOR authData
-			'BBBB', // signature
-		].join('\n');
+// ─── fido2Backend.js - resident credential enumeration ──────────────────────
 
-		assert.throws(
-			() => parseAssertionOutput(stdout, 'login.microsoft.com', [
-				{ id: 'cred1' },
-				{ id: 'cred2' },
-			]),
-			/No credential ID/,
-		);
+describe('WebAuthn fido2Backend - resident credential list parsing', () => {
+	const { _parseResidentCredentialList } = require('../../app/webauthn/fido2Backend');
+
+	it('parses a credential line into base64url id and user handle', () => {
+		// fido2-token -L -k output (libfido2 tools/credman.c print_rk):
+		// "NN: <credId base64> <displayName> <userId base64> <type> <prot>"
+		const stdout = '00: T0Y60HIbtJ9OJkyKaflJ82fJHV7PVuL8814yAhxxzf/7gmgar/d6JnVQa3lk9VjY5ilM user@example.com fxEoxorlyfCKJ5o2h+R5OGHzYtLXybXCNm9MMhw9Ubw= es256 uvopt\n';
+
+		const creds = _parseResidentCredentialList(stdout);
+
+		assert.strictEqual(creds.length, 1);
+		assert.strictEqual(creds[0].credentialId, 'T0Y60HIbtJ9OJkyKaflJ82fJHV7PVuL8814yAhxxzf_7gmgar_d6JnVQa3lk9VjY5ilM');
+		assert.strictEqual(creds[0].userHandle, 'fxEoxorlyfCKJ5o2h-R5OGHzYtLXybXCNm9MMhw9Ubw');
 	});
 
-	it('uses passed credentialId when provided', () => {
-		const stdout = [
-			'WCU1bJ7UoJMhuWlfHq+RggPxtV9onaYfvJYYTBV92mgMgQUAAAA/',
-			'MEUCIQDKkAXNUi3UU9edMr1+ag5/kFrsoFP8btYu63fEUJEjMAIgX63DiInGGuKk1+Gr3IxRpUh80YT3wPugS8tELPzr1Bg=',
-		].join('\n');
+	it('handles display names containing spaces', () => {
+		const stdout = '01: AAAA Some Display Name BBBB es256 uvopt+uvblocked\n';
 
-		const result = parseAssertionOutput(stdout, 'other.rp', [
-			{ id: 'cred1' },
-			{ id: 'cred2' },
-		], 'passed-cred-id');
-		assert.strictEqual(result.credentialId, 'passed-cred-id');
+		const creds = _parseResidentCredentialList(stdout);
+
+		assert.strictEqual(creds.length, 1);
+		assert.strictEqual(creds[0].credentialId, 'AAAA');
+		assert.strictEqual(creds[0].userHandle, 'BBBB');
+	});
+
+	it('parses multiple credentials', () => {
+		const stdout = '00: AAAA one CCCC es256 uvopt\n01: BBBB two DDDD es256 uvopt\n';
+
+		const creds = _parseResidentCredentialList(stdout);
+
+		assert.strictEqual(creds.length, 2);
+		assert.strictEqual(creds[0].credentialId, 'AAAA');
+		assert.strictEqual(creds[1].credentialId, 'BBBB');
+	});
+
+	it('ignores lines that are not credential entries', () => {
+		assert.deepStrictEqual(_parseResidentCredentialList(''), []);
+		assert.deepStrictEqual(_parseResidentCredentialList('Enter PIN for /dev/hidraw2:\n'), []);
+		assert.deepStrictEqual(_parseResidentCredentialList('fido2-token: fido_credman_get_dev_rk: FIDO_ERR_INVALID_ARGUMENT\n'), []);
+	});
+
+	it('handles the payment column appended by libfido2 1.17', () => {
+		// print_rk grew a seventh column ("pay"/"nopay") in 1.17.0. Counting
+		// back from the end without stripping it lands on the algorithm.
+		const creds = _parseResidentCredentialList('00: AAAA user@example.com BBBB es256 uvopt nopay\n01: CCCC other@example.com DDDD es256 uvopt pay\n');
+
+		assert.strictEqual(creds.length, 2);
+		assert.strictEqual(creds[0].credentialId, 'AAAA');
+		assert.strictEqual(creds[0].userHandle, 'BBBB');
+		assert.strictEqual(creds[1].credentialId, 'CCCC');
+		assert.strictEqual(creds[1].userHandle, 'DDDD');
+	});
+
+	it('fails closed when a credential line does not parse', () => {
+		// A display name containing a newline splits one credential into two
+		// fragments. Skipping the unparseable fragment would make two accounts
+		// look like one and defeat the multi-account guard, so it must throw.
+		assert.throws(
+			() => _parseResidentCredentialList('00: AAAA first\nline BBBB es256 uvopt\n'),
+			/NotAllowedError/,
+		);
+		// Unknown algorithm in the type column: not a format this parser knows.
+		assert.throws(
+			() => _parseResidentCredentialList('00: AAAA name BBBB frobnicate uvopt\n'),
+			/NotAllowedError/,
+		);
+		// Field that must be base64 is not.
+		assert.throws(
+			() => _parseResidentCredentialList('00: AAAA name not!base64 es256 uvopt\n'),
+			/NotAllowedError/,
+		);
 	});
 });
 
@@ -366,27 +410,18 @@ describe('WebAuthn fido2Backend - credential creation output parsing', () => {
 // ─── fido2Backend.js - argument building ────────────────────────────────────
 
 describe('WebAuthn fido2Backend - getAssertion argument construction', () => {
-	it('uses -r for resident assertion (no allowCredentials)', () => {
-		const args = buildAssertArgs('required', false);
-		assert.ok(args.includes('-r'));
-		assert.ok(args.includes('-v'));
-		assert.deepStrictEqual(args, ['-G', '-r', '-v']);
-	});
-
-	it('omits -r when allowCredentials are provided', () => {
-		const args = buildAssertArgs('required', true);
-		assert.ok(!args.includes('-r'));
+	it('adds -v for required userVerification', () => {
+		const args = buildAssertArgs('required');
 		assert.deepStrictEqual(args, ['-G', '-v']);
 	});
 
 	it('omits -v for preferred userVerification', () => {
-		const args = buildAssertArgs('preferred', false);
-		assert.ok(!args.includes('-v'));
-		assert.deepStrictEqual(args, ['-G', '-r']);
+		const args = buildAssertArgs('preferred');
+		assert.deepStrictEqual(args, ['-G']);
 	});
 
 	it('omits -v for discouraged userVerification', () => {
-		const args = buildAssertArgs('discouraged', true);
+		const args = buildAssertArgs('discouraged');
 		assert.deepStrictEqual(args, ['-G']);
 	});
 });
@@ -419,7 +454,7 @@ describe('WebAuthn fido2Backend - createCredential argument construction', () =>
 // ─── fido2Backend.js - stdin construction ───────────────────────────────────
 
 describe('WebAuthn fido2Backend - stdin line construction', () => {
-	it('builds correct assertion input for resident credentials (no allowCredentials)', () => {
+	it('builds the shared assertion input prefix (clientDataHash and rpId)', () => {
 		const clientDataHash = Buffer.from('fake-hash-32-bytes-for-testing!!');
 		const rpId = 'login.microsoft.com';
 		const inputLines = [clientDataHash.toString('base64'), sanitizeForFido2(rpId)];
@@ -482,5 +517,539 @@ describe('WebAuthn fido2Backend - stdin line construction', () => {
 		}
 
 		assert.strictEqual(allLines[2], '1234');
+	});
+});
+
+// ─── fido2Backend.js - silent probe narrowing ───────────────────────────────
+
+// One full assertion per listed credential means one blind touch per entry.
+// narrowCandidates() must reduce the list to the probed match, and must fall
+// back to the full list when nothing probes as present (credProtect hides
+// credentials from silent probes), so probing can only remove touches.
+describe('WebAuthn fido2Backend - narrowCandidates', () => {
+	const { _narrowCandidates } = require('../../app/webauthn/fido2Backend');
+	const creds = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+
+	it('returns a single-credential list untouched without probing', async () => {
+		let probed = 0;
+		const single = [{ id: 'only' }];
+		const result = await _narrowCandidates(single, async () => { probed++; return true; });
+		assert.strictEqual(result, single);
+		assert.strictEqual(probed, 0);
+	});
+
+	it('narrows to the first credential that probes as present', async () => {
+		const probedIds = [];
+		const result = await _narrowCandidates(creds, async (c) => {
+			probedIds.push(c.id);
+			return c.id === 'b';
+		});
+		assert.deepStrictEqual(result, [{ id: 'b' }]);
+		assert.deepStrictEqual(probedIds, ['a', 'b'], 'probing must stop at the match');
+	});
+
+	it('falls back to the full list when no probe matches', async () => {
+		const probedIds = [];
+		const result = await _narrowCandidates(creds, async (c) => {
+			probedIds.push(c.id);
+			return false;
+		});
+		assert.strictEqual(result, creds);
+		assert.deepStrictEqual(probedIds, ['a', 'b', 'c']);
+	});
+});
+
+const credentialResponse = {
+	credentialId: 'credential',
+	rawId: '',
+	type: 'public-key',
+	attestationObject: '',
+	authenticatorData: '',
+	clientDataJson: '',
+	signature: '',
+	userHandle: null,
+};
+
+describe('WebAuthn main-frame override', () => {
+	const override = readFileSync(path.join(__dirname, '..', '..', 'app', 'browser', 'tools', 'webauthnOverride.js'), 'utf8');
+
+	it('returns PublicKeyCredential instances for create and get', async () => {
+		class PublicKeyCredential {}
+		class AuthenticatorAttestationResponse {}
+		class AuthenticatorAssertionResponse {}
+		const credentials = { create: () => {}, get: () => {} };
+		const module = { exports: {} };
+
+		new vm.Script(override, { filename: 'webauthnOverride.js' }).runInNewContext({
+			PublicKeyCredential,
+			AuthenticatorAttestationResponse,
+			AuthenticatorAssertionResponse,
+			DOMException,
+			atob: () => '',
+			btoa: () => '',
+			console: { debug: () => {}, error: () => {}, info: () => {}, warn: () => {} },
+			module,
+			navigator: { credentials },
+			process: { platform: 'linux' },
+			window: { addEventListener: () => {} },
+		});
+		module.exports.init(
+			{ auth: { webauthn: { enabled: true } } },
+			{ invoke: async () => ({ success: true, data: credentialResponse }) },
+		);
+
+		const created = await credentials.create({
+			publicKey: { challenge: new Uint8Array(), user: { id: new Uint8Array() }, pubKeyCredParams: [] },
+		});
+		const asserted = await credentials.get({ publicKey: { challenge: new Uint8Array() } });
+
+		assert.ok(created instanceof PublicKeyCredential);
+		assert.ok(asserted instanceof PublicKeyCredential);
+		// The bridge/fido login page instanceof-checks the response object as
+		// well and silently discards the credential otherwise (#2719).
+		assert.ok(created.response instanceof AuthenticatorAttestationResponse);
+		assert.ok(asserted.response instanceof AuthenticatorAssertionResponse);
+	});
+});
+
+// The subframe override is a template string run through executeJavaScript, so
+// a syntax error in it fails silently at runtime and surfaces only as logins
+// not working inside the login iframe. Nothing else parses it.
+describe('WebAuthn subframe injection - injected script', () => {
+	const injected = (() => {
+		const src = readFileSync(path.join(__dirname, '..', '..', 'app', 'webauthn', 'index.js'), 'utf8');
+		const start = src.indexOf('wf.executeJavaScript(String.raw`');
+		assert.notStrictEqual(start, -1, 'injected block not found');
+		const open = src.indexOf('`', start);
+		const close = src.indexOf('`)', open + 1);
+		assert.notStrictEqual(close, -1, 'closing backtick not found');
+		return src.slice(open + 1, close);
+	})();
+
+	it('parses as valid JavaScript', () => {
+		assert.doesNotThrow(() => new vm.Script(injected, { filename: 'injected-subframe.js' }));
+	});
+
+	// The relayed credential has to carry the same members as the main-frame
+	// reconstruction or the page serialises a different body (#2828).
+	it('gives the relayed credential toJSON and getAuthenticatorData', () => {
+		assert.ok(injected.includes('toJSON'));
+		assert.ok(injected.includes('getAuthenticatorData'));
+	});
+
+	it('returns PublicKeyCredential instances for create and get', async () => {
+		class PublicKeyCredential {}
+		class AuthenticatorAttestationResponse {}
+		class AuthenticatorAssertionResponse {}
+		let messageListener;
+		const credentials = { create: () => {}, get: () => {} };
+		const window = {
+			addEventListener: (_type, listener) => { messageListener = listener; },
+			removeEventListener: () => {},
+			parent: {
+				postMessage: ({ id }) => messageListener({
+					data: { type: 'webauthn-response', id, result: credentialResponse },
+				}),
+			},
+		};
+
+		new vm.Script(injected, { filename: 'injected-subframe.js' }).runInNewContext({
+			PublicKeyCredential,
+			AuthenticatorAttestationResponse,
+			AuthenticatorAssertionResponse,
+			DOMException,
+			atob: () => '',
+			btoa: () => '',
+			console: { info: () => {} },
+			crypto: { randomUUID: () => 'request-id' },
+			navigator: { credentials },
+			setTimeout: () => 0,
+			window,
+		});
+
+		const created = await credentials.create({
+			publicKey: { challenge: new Uint8Array(), user: { id: new Uint8Array() }, pubKeyCredParams: [] },
+		});
+		const asserted = await credentials.get({ publicKey: { challenge: new Uint8Array() } });
+
+		assert.ok(created instanceof PublicKeyCredential);
+		assert.ok(asserted instanceof PublicKeyCredential);
+		// Same instanceof requirement as the main-frame override (#2719).
+		assert.ok(created.response instanceof AuthenticatorAttestationResponse);
+		assert.ok(asserted.response instanceof AuthenticatorAssertionResponse);
+	});
+});
+
+// ─── Cancelling a security-key operation (issue #2631) ────────────────────────
+
+describe('Security key cancellation', () => {
+	const fido2Backend = require('../../app/webauthn/fido2Backend');
+
+	it('rejects an already-cancelled assertion before touching the device', async () => {
+		const controller = new AbortController();
+		controller.abort();
+
+		await assert.rejects(
+			() => fido2Backend.getAssertion({ abortSignal: controller.signal }),
+			// Reaching the device would fail with "No FIDO2 hardware device found"
+			// instead, so this also proves enumeration was skipped.
+			(err) => err.message === fido2Backend.CANCELLED_MESSAGE,
+		);
+	});
+
+	it('rejects an already-cancelled credential creation before touching the device', async () => {
+		const controller = new AbortController();
+		controller.abort();
+
+		await assert.rejects(
+			() => fido2Backend.createCredential({ abortSignal: controller.signal }),
+			(err) => err.message === fido2Backend.CANCELLED_MESSAGE,
+		);
+	});
+
+	it('kills the detached child process group when cancelled mid-call', async () => {
+		const controller = new AbortController();
+		// Stands in for fido2-assert blocking on the user-presence check: spawned
+		// detached exactly the same way, and never exits on its own. Uses this
+		// Node binary rather than `sleep`, which does not exist on Windows.
+		const pending = fido2Backend._spawnFido2(
+			process.execPath,
+			['-e', 'setTimeout(() => {}, 30_000)'],
+			[],
+			30_000,
+			null,
+			controller.signal,
+		);
+
+		// Give the child a moment to actually exist before cancelling it.
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		controller.abort();
+
+		await assert.rejects(pending, (err) => err.message === fido2Backend.CANCELLED_MESSAGE);
+	});
+
+	it('leaves an uncancelled call alone', async () => {
+		const controller = new AbortController();
+		const { stdout } = await fido2Backend._spawnFido2(
+			process.execPath,
+			['-e', 'process.stdout.write("ok")'],
+			[],
+			5000,
+			null,
+			controller.signal,
+		);
+
+		assert.strictEqual(stdout.trim(), 'ok');
+	});
+
+	it('marks a cancellation as NotAllowedError so the page offers another method', () => {
+		assert.match(fido2Backend.CANCELLED_MESSAGE, /^NotAllowedError:/);
+	});
+});
+
+// ─── Writing to a child that has already gone (#2920) ────────────────────────
+
+describe('Security key stdin writes against a closed pipe', () => {
+	const fido2Backend = require('../../app/webauthn/fido2Backend');
+
+	it('does not raise an uncaught exception when a write lands on a closed stdin', async () => {
+		// The child closes its read end before prompting, so both the parameter
+		// write and the PIN write hit a dead pipe. With no listener on stdin that
+		// EPIPE becomes an uncaught exception, and the handler in app/index.js
+		// does not classify it as recoverable, so it calls process.exit(1).
+		const uncaught = [];
+		const trap = (err) => uncaught.push(err);
+		process.on('uncaughtException', trap);
+
+		try {
+			await assert.rejects(
+				fido2Backend._spawnFido2(
+					process.execPath,
+					[
+						'-e',
+						'require("node:fs").closeSync(0);' +
+							'process.stderr.write("Enter PIN for /dev/hidraw0:");' +
+							'setTimeout(() => process.exit(1), 300);',
+					],
+					[],
+					5000,
+					'1234',
+					null,
+				),
+				/exited with code 1/,
+			);
+			// The write is asynchronous, so give the EPIPE a chance to surface.
+			await new Promise((resolve) => setTimeout(resolve, 250));
+
+			assert.deepStrictEqual(
+				uncaught.map((err) => err.code),
+				[],
+				'writing the PIN to a dead child must not throw out of the promise',
+			);
+		} finally {
+			process.off('uncaughtException', trap);
+		}
+	});
+});
+
+// ─── The allowCredentials retry loop, driven for real ─────────────────────────
+//
+// getAssertion() walks the credentials the server allowed until one is on the
+// key. Asserting a copy of that decision proves nothing, so these tests put
+// stub `fido2-token` / `fido2-assert` executables on PATH and run the real
+// function against them, counting how many times the stub was spawned.
+//
+// The stubs are shebang scripts, which Windows cannot execute directly. The
+// backend is Linux-only anyway (Chromium handles WebAuthn natively elsewhere).
+
+describe('getAssertion allowCredentials loop', () => {
+	const fs = require('node:fs');
+	const os = require('node:os');
+	const fido2Backend = require('../../app/webauthn/fido2Backend');
+
+	const posixOnly = { skip: process.platform === 'win32' && 'stub binaries need a POSIX shebang' };
+
+	let stubDir;
+	let logPath;
+	let originalPath;
+
+	// Two lines is what fido2-assert emits without echoing input back:
+	// CBOR-wrapped authenticator data, then the signature.
+	const successStdout = [
+		cborEncode(Buffer.from('authenticator-data')).toString('base64'),
+		Buffer.from('signature-bytes').toString('base64'),
+	].join('\n') + '\n';
+
+	// When the asserted credential is resident, fido2-assert appends the user
+	// id as a final line. The credential id never appears in its output; it
+	// comes from the fido2-token credman listing instead.
+	const RESIDENT_CREDENTIAL = Buffer.from('resident-cred');
+	const USER_HANDLE = Buffer.from('user-handle');
+	const residentStdout = successStdout.trimEnd() + '\n' + USER_HANDLE.toString('base64') + '\n';
+
+	const credential = (name) => ({ id: base64urlEncode(Buffer.from(name)), type: 'public-key' });
+	const THREE_CREDENTIALS = [credential('cred-one'), credential('cred-two'), credential('cred-three')];
+
+	function writeStub(name, body) {
+		const file = path.join(stubDir, name);
+		fs.writeFileSync(file, `#!${process.execPath}\n${body}`, { mode: 0o755 });
+	}
+
+	before(() => {
+		if (process.platform === 'win32') return;
+		stubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fido2-stub-'));
+		logPath = path.join(stubDir, 'calls.log');
+
+		// -L alone lists devices; -L -k <rpId> <device> lists resident credentials.
+		writeStub('fido2-token', `
+			if (process.argv.includes("-k")) {
+				if (process.env.FIDO2_STUB_RK_FAIL) {
+					process.stderr.write("fido2-token: fido_credman_get_dev_rk: FIDO_ERR_INVALID_ARGUMENT");
+					process.exit(1);
+				}
+				process.stdout.write(process.env.FIDO2_STUB_RK_LINES || "");
+				process.exit(0);
+			}
+			process.stdout.write("/dev/hidraw9: vendor=0x1050, product=0x0407 (Stub)\\n");
+		`);
+
+		// Reads stdin to completion first, exactly like the real tool, so the
+		// backend's parameter write never lands on a closed pipe. Each behaviour
+		// is consumed in order, one per spawn.
+		writeStub('fido2-assert', `
+			const fs = require("node:fs");
+			// Safety net: a stalled test must not leave this running forever.
+			setTimeout(() => process.exit(9), 20000);
+			const chunks = [];
+			process.stdin.on("data", (c) => chunks.push(c));
+			process.stdin.on("end", run);
+			let started = false;
+			function run() {
+				if (started) return;
+				started = true;
+				fs.appendFileSync(process.env.FIDO2_STUB_LOG, "call\\n");
+				const calls = fs.readFileSync(process.env.FIDO2_STUB_LOG, "utf8").split("\\n").filter(Boolean).length;
+				const script = JSON.parse(process.env.FIDO2_STUB_SCRIPT);
+				const behaviour = script[calls - 1] || script[script.length - 1];
+				if (behaviour === "success" || behaviour === "success-resident") {
+					process.stdout.write(behaviour === "success" ? process.env.FIDO2_STUB_STDOUT : process.env.FIDO2_STUB_STDOUT_RESIDENT);
+					process.exit(0);
+				}
+				if (behaviour === "hang") return;
+				process.stderr.write(behaviour === "bad-pin" ? "FIDO_ERR_PIN_INVALID" : "FIDO_ERR_NO_CREDENTIALS");
+				process.exit(1);
+			}
+		`);
+
+		originalPath = process.env.PATH;
+		process.env.PATH = `${stubDir}${path.delimiter}${originalPath}`;
+		process.env.FIDO2_STUB_LOG = logPath;
+		process.env.FIDO2_STUB_STDOUT = successStdout;
+		process.env.FIDO2_STUB_STDOUT_RESIDENT = residentStdout;
+		process.env.FIDO2_STUB_RK_LINES = `00: ${RESIDENT_CREDENTIAL.toString('base64')} Stub Display Name ${USER_HANDLE.toString('base64')} es256 uvopt\n`;
+	});
+
+	after(() => {
+		if (process.platform === 'win32') return;
+		process.env.PATH = originalPath;
+		delete process.env.FIDO2_STUB_LOG;
+		delete process.env.FIDO2_STUB_SCRIPT;
+		delete process.env.FIDO2_STUB_STDOUT;
+		delete process.env.FIDO2_STUB_STDOUT_RESIDENT;
+		delete process.env.FIDO2_STUB_RK_LINES;
+		fs.rmSync(stubDir, { recursive: true, force: true });
+	});
+
+	/** Arm the stub with one behaviour per expected spawn and reset the counter. */
+	function arm(...behaviours) {
+		fs.writeFileSync(logPath, '');
+		process.env.FIDO2_STUB_SCRIPT = JSON.stringify(behaviours);
+	}
+
+	const spawnCount = () => fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean).length;
+
+	async function waitForSpawns(count) {
+		const deadline = Date.now() + 5000;
+		while (spawnCount() < count) {
+			if (Date.now() > deadline) throw new Error(`stub spawned ${spawnCount()} times, expected ${count}`);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+	}
+
+	const assertionOptions = (extra) => ({
+		challenge: base64urlEncode(Buffer.from('challenge')),
+		rpId: 'login.microsoft.com',
+		origin: 'https://login.microsoft.com',
+		timeout: 30,
+		...extra,
+	});
+
+	it('probes for the credential on the key and asserts only against it', posixOnly, async () => {
+		// Spawns: probe cred-one (miss), probe cred-two (match), real assertion.
+		arm('no-credentials', 'success', 'success');
+
+		const result = await fido2Backend.getAssertion(assertionOptions({ allowCredentials: THREE_CREDENTIALS }));
+
+		assert.strictEqual(result.credentialId, THREE_CREDENTIALS[1].id);
+		assert.strictEqual(spawnCount(), 3);
+	});
+
+	it('falls back to trying each credential when no probe matches', posixOnly, async () => {
+		// Spawns: three probe misses, then the sequential walk: miss, success.
+		arm('no-credentials', 'no-credentials', 'no-credentials', 'no-credentials', 'success');
+
+		const result = await fido2Backend.getAssertion(assertionOptions({ allowCredentials: THREE_CREDENTIALS }));
+
+		assert.strictEqual(result.credentialId, THREE_CREDENTIALS[1].id);
+		assert.strictEqual(spawnCount(), 5);
+	});
+
+	it('skips probing when only one credential is allowed', posixOnly, async () => {
+		arm('success');
+
+		const result = await fido2Backend.getAssertion(assertionOptions({ allowCredentials: [THREE_CREDENTIALS[0]] }));
+
+		assert.strictEqual(result.credentialId, THREE_CREDENTIALS[0].id);
+		assert.strictEqual(spawnCount(), 1);
+	});
+
+	it('stops trying further credentials once cancelled', posixOnly, async () => {
+		arm('hang');
+		const controller = new AbortController();
+
+		const pending = fido2Backend.getAssertion(assertionOptions({
+			allowCredentials: THREE_CREDENTIALS,
+			abortSignal: controller.signal,
+		}));
+
+		await waitForSpawns(1);
+		controller.abort();
+
+		await assert.rejects(pending, (err) => err.message === fido2Backend.CANCELLED_MESSAGE);
+		// The whole point: one child, not one per allowed credential. The first
+		// spawn is a probe here, so this also pins that a cancel mid-probe
+		// rejects instead of reading as a miss and probing on.
+		assert.strictEqual(spawnCount(), 1);
+	});
+
+	it('does not retry an error that is not "wrong credential"', posixOnly, async () => {
+		// Spawns: three probe misses, then the first sequential attempt fails
+		// with a final error and the walk must stop there.
+		arm('no-credentials', 'no-credentials', 'no-credentials', 'bad-pin');
+
+		await assert.rejects(
+			() => fido2Backend.getAssertion(assertionOptions({ allowCredentials: THREE_CREDENTIALS })),
+			/FIDO_ERR_PIN_INVALID/,
+		);
+		assert.strictEqual(spawnCount(), 4);
+	});
+
+	it('tries every allowed credential before giving up', posixOnly, async () => {
+		// Three probe misses, then three sequential misses.
+		arm('no-credentials');
+
+		await assert.rejects(
+			() => fido2Backend.getAssertion(assertionOptions({ allowCredentials: THREE_CREDENTIALS })),
+			/FIDO_ERR_NO_CREDENTIALS/,
+		);
+		assert.strictEqual(spawnCount(), 6);
+	});
+
+	it('resolves a discoverable sign-in by enumerating resident credentials', posixOnly, async () => {
+		arm('success-resident');
+
+		const result = await fido2Backend.getAssertion(assertionOptions({}));
+
+		// The credential id comes from the credman listing, the user handle from
+		// the assertion output, and the ceremony ran once with that credential.
+		assert.strictEqual(result.credentialId, base64urlEncode(RESIDENT_CREDENTIAL));
+		assert.strictEqual(result.userHandle, base64urlEncode(USER_HANDLE));
+		assert.strictEqual(spawnCount(), 1);
+	});
+
+	it('fails a discoverable sign-in cleanly when the key holds no credential for the site', posixOnly, async () => {
+		arm('success-resident');
+		const saved = process.env.FIDO2_STUB_RK_LINES;
+		process.env.FIDO2_STUB_RK_LINES = '';
+		try {
+			await assert.rejects(
+				() => fido2Backend.getAssertion(assertionOptions({})),
+				/NotAllowedError: no credential for this site/,
+			);
+			assert.strictEqual(spawnCount(), 0);
+		} finally {
+			process.env.FIDO2_STUB_RK_LINES = saved;
+		}
+	});
+
+	it('maps a key without credential management to NotAllowedError with guidance', posixOnly, async () => {
+		// FIDO_ERR_INVALID_ARGUMENT raw would hit mapError's "invalid" branch
+		// and reach the page as InvalidStateError.
+		arm('success-resident');
+		process.env.FIDO2_STUB_RK_FAIL = '1';
+		try {
+			await assert.rejects(
+				() => fido2Backend.getAssertion(assertionOptions({})),
+				/^Error: NotAllowedError: .*entering your email address/,
+			);
+			assert.strictEqual(spawnCount(), 0);
+		} finally {
+			delete process.env.FIDO2_STUB_RK_FAIL;
+		}
+	});
+
+	it('fails a discoverable sign-in cleanly when the key holds several accounts', posixOnly, async () => {
+		arm('success-resident');
+		const saved = process.env.FIDO2_STUB_RK_LINES;
+		process.env.FIDO2_STUB_RK_LINES = saved + `01: ${base64urlEncode(Buffer.from('other-cred'))} Other Name ${base64urlEncode(Buffer.from('other-user'))} es256 uvopt\n`;
+		try {
+			await assert.rejects(
+				() => fido2Backend.getAssertion(assertionOptions({})),
+				/more than one account/,
+			);
+			assert.strictEqual(spawnCount(), 0);
+		} finally {
+			process.env.FIDO2_STUB_RK_LINES = saved;
+		}
 	});
 });

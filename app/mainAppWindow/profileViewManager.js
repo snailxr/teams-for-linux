@@ -1,7 +1,19 @@
-const { WebContentsView, session } = require("electron");
+const { WebContentsView, session, ipcMain } = require("electron");
 const path = require("node:path");
+const SenderProfileMap = require("./senderProfileMap");
 
 const LEGACY_PARTITION = "persist:teams-4-linux";
+
+// The switcher renders as a small avatar pill anchored in the BOTTOM-LEFT
+// corner (Teams' left rail is empty there, so nothing is covered — unlike the
+// top band which holds global search / back-forward / the account menu, #2661).
+// At rest the WebContentsView is just this square in the corner; profile views
+// are never inset. Exported for the e2e bounds assertions.
+const SWITCHER_PILL_SIZE = 56;
+
+// When the pill's dropdown is open the view grows to cover the FULL content
+// area so its scrim dims the whole app (a click anywhere outside the dropdown
+// dismisses it) and the dropdown — anchored above the pill — is not clipped.
 
 // Hostnames the bootstrap-on-navigate listener treats as "Teams was
 // successfully reached" — i.e. the post-login destinations. We
@@ -71,11 +83,23 @@ class ProfileViewManager {
   #config;
   #bindDisplayMediaHandler;
   #views = new Map();
+  // Phase 2 foundation: webContents → profile attribution for main-process
+  // IPC handlers (tray/badge/notification aggregation consumes this next).
+  #registry;
+  // profileId → { wcId, partition }, captured at view creation so teardown
+  // never depends on the WebContents still being reachable (a page can
+  // destroy its own webContents, e.g. an auth flow calling window.close()).
+  #viewMeta = new Map();
   #handlers = null;
   #resizeHandler = null;
   #navigationHandler = null;
   #bootstrapInFlight = false;
   #initialized = false;
+  // The switcher pill (a single persistent WebContentsView held separately from
+  // #views so #hideAllOverlays never detaches it).
+  #chromeView = null;
+  #chromeExpanded = false; // dropdown open (transient)
+  #setExpandedHandler = null;
 
   /**
    * @param {Electron.BrowserWindow} window  Main app window
@@ -92,23 +116,52 @@ class ProfileViewManager {
     this.#profilesManager = profilesManager;
     this.#config = config;
     this.#bindDisplayMediaHandler = bindDisplayMediaHandler;
+    this.#registry = new SenderProfileMap(profilesManager);
   }
 
   initialize() {
     if (this.#initialized) return;
     this.#initialized = true;
 
+    // The root window hosts Profile 0 (legacy partition).
+    this.#registry.setRootWebContentsId(this.#window.webContents.id);
+    // Seed the cached root profile id; afterwards the add/remove handlers
+    // keep it current, so resolution never touches the settings store
+    // (electron-store re-reads its JSON file on every access — too costly
+    // for the per-badge-tick hot path Phase 2 puts lookups on).
+    this.#registry.setRootProfileId(
+      this.#profilesManager.getLegacyProfile()?.id ?? null
+    );
+
     this.#handlers = {
       add: (profile) => this.#onAdd(profile),
+      update: () => this.#pushSwitcherState(),
       switch: (profile) => this.#onSwitch(profile),
       remove: (result) => this.#onRemove(result),
     };
     this.#profilesManager.on("add", this.#handlers.add);
+    this.#profilesManager.on("update", this.#handlers.update);
     this.#profilesManager.on("switch", this.#handlers.switch);
     this.#profilesManager.on("remove", this.#handlers.remove);
 
     this.#resizeHandler = () => this.#applyBoundsToAll();
     this.#window.on("resize", this.#resizeHandler);
+
+    // Only act on events from our own pill's webContents. Returns once the
+    // bounds are applied so the renderer can await before revealing the
+    // dropdown (avoids a first-open clip while the view is still pill-sized).
+    this.#setExpandedHandler = (event, expanded) => {
+      if (!this.#chromeView || event.sender !== this.#chromeView.webContents) {
+        return;
+      }
+      this.#chromeExpanded = !!expanded;
+      this.#applyChromeBounds();
+      this.#raiseChrome();
+    };
+    // Grow the view to full-window while the dropdown is open (so the scrim
+    // covers the app and the dropdown isn't clipped), shrink back to the
+    // corner pill on close; the renderer toggles this on dropdown open/close.
+    ipcMain.handle("profile-switcher-set-expanded", this.#setExpandedHandler);
 
     // Bootstrap-on-navigate: a fresh-install user launches with the
     // legacy partition empty, so the startup bootstrap sees no cookies
@@ -156,6 +209,11 @@ class ProfileViewManager {
 
     const active = this.#profilesManager.getActive();
     if (active) this.#showActive(active);
+
+    // Create the switcher pill LAST so it sits above the active profile view.
+    // From here on, every #showActive re-raises it (adding a profile view
+    // would otherwise paint over it).
+    this.#createChromeView();
   }
 
   /**
@@ -235,9 +293,14 @@ class ProfileViewManager {
     if (!this.#initialized) return;
     if (this.#handlers) {
       this.#profilesManager.off("add", this.#handlers.add);
+      this.#profilesManager.off("update", this.#handlers.update);
       this.#profilesManager.off("switch", this.#handlers.switch);
       this.#profilesManager.off("remove", this.#handlers.remove);
       this.#handlers = null;
+    }
+    if (this.#setExpandedHandler) {
+      ipcMain.removeHandler("profile-switcher-set-expanded");
+      this.#setExpandedHandler = null;
     }
     if (this.#resizeHandler) {
       this.#window.removeListener("resize", this.#resizeHandler);
@@ -253,25 +316,79 @@ class ProfileViewManager {
     for (const profileId of this.#views.keys()) {
       this.#destroyView(profileId);
     }
+    if (this.#chromeView) {
+      try {
+        this.#window.contentView.removeChildView(this.#chromeView);
+      } catch {
+        // Already detached; ignore.
+      }
+      if (!this.#chromeView.webContents.isDestroyed()) {
+        this.#chromeView.webContents.close();
+      }
+      this.#chromeView = null;
+    }
+    this.#registry.clear();
+    this.#viewMeta.clear();
     this.#initialized = false;
+  }
+
+  // --- Profile attribution (Phase 2 foundation) ------------------------
+
+  /**
+   * Resolve a webContents to the id of the profile that owns it: a profile
+   * view's id, or the root window's Profile 0. Returns null for any
+   * unattributed sender: the switcher pill, dialog windows, the root window
+   * while Profile 0 does not exist (pre-bootstrap, or after its removal) —
+   * and, for now, child windows / webview guests spawned by a profile view
+   * (see the KNOWN GAP note in senderProfileMap.js). Null means
+   * "unattributed", never "safe to ignore".
+   * @param {Electron.WebContents} webContents
+   * @returns {string|null}
+   */
+  resolveProfileId(webContents) {
+    if (!webContents || typeof webContents.id !== "number") return null;
+    return this.#registry.resolveProfileId(webContents.id);
+  }
+
+  /**
+   * Resolve an IPC event straight to the sender's full profile record.
+   * Null under the same contract as {@link resolveProfileId}, plus when the
+   * mapped profile record no longer exists in the store.
+   * @param {Electron.IpcMainEvent|Electron.IpcMainInvokeEvent} event
+   * @returns {object|null}
+   */
+  getProfileFor(event) {
+    return this.#registry.getProfileFor(event);
   }
 
   // --- Event handlers --------------------------------------------------
 
   #onAdd(profile) {
+    // Profile 0 (legacy partition) lives on the root window; no overlay
+    // needed — but its arrival (first-run bootstrap) is what makes root-
+    // window senders attributable. Other profiles get a WebContentsView.
+    // Either way the pill must re-render to show the new profile.
     if (profile.partition === LEGACY_PARTITION) {
-      // Profile 0 lives on the root window; no overlay needed.
-      return;
+      this.#registry.setRootProfileId(profile.id);
+    } else {
+      this.#createView(profile);
     }
-    this.#createView(profile);
+    this.#pushSwitcherState();
   }
 
   #onSwitch(profile) {
     this.#showActive(profile);
+    this.#pushSwitcherState();
   }
 
   #onRemove({ removedId, activeId }) {
     this.#destroyView(removedId);
+    // Re-derive the cached root profile id: removing Profile 0 must make
+    // root-window senders unattributed again. One settings read on a rare
+    // event, keeping the lookup path I/O-free.
+    this.#registry.setRootProfileId(
+      this.#profilesManager.getLegacyProfile()?.id ?? null
+    );
     if (activeId) {
       const next = this.#profilesManager
         .list()
@@ -279,7 +396,9 @@ class ProfileViewManager {
       if (next) this.#showActive(next);
     } else {
       this.#hideAllOverlays();
+      this.#raiseChrome();
     }
+    this.#pushSwitcherState();
   }
 
   // --- View lifecycle --------------------------------------------------
@@ -306,7 +425,22 @@ class ProfileViewManager {
     // binding does not carry across to profile partitions (#2529).
     this.#bindDisplayMediaHandler(view.webContents.session);
 
-    this.#views.set(profile.id, view);
+    const wcId = view.webContents.id;
+    const profileId = profile.id;
+    this.#views.set(profileId, view);
+    this.#viewMeta.set(profileId, { wcId, partition: profile.partition });
+    this.#registry.register(wcId, profileId);
+    // Full symmetric cleanup when the webContents dies outside profile
+    // removal (a page can destroy its own webContents): drop the view AND
+    // the attribution mapping, so a later remove/dispose of this profile
+    // doesn't tear down through a dead view. Idempotent with #destroyView.
+    // #viewMeta is deliberately retained: the profile record still exists,
+    // and a later remove must clear the partition's storage (ADR-020 remove
+    // contract) even though the view is gone.
+    view.webContents.once("destroyed", () => {
+      this.#views.delete(profileId);
+      this.#registry.unregister(wcId);
+    });
     this.#applyBounds(view);
 
     const url = profile.url || this.#config.url;
@@ -316,39 +450,54 @@ class ProfileViewManager {
   }
 
   #destroyView(profileId) {
+    // Keyed on the creation-time meta, not the live view: if the view's
+    // webContents destroyed itself earlier (see #createView), the view entry
+    // is already gone but the removal contract below must still run.
     const view = this.#views.get(profileId);
-    if (!view) return;
+    const meta = this.#viewMeta.get(profileId);
     this.#views.delete(profileId);
+    this.#viewMeta.delete(profileId);
+    if (!view && !meta) return;
+    if (meta) this.#registry.unregister(meta.wcId);
 
-    try {
-      this.#window.contentView.removeChildView(view);
-    } catch {
-      // View may not be currently attached; ignore.
+    if (view) {
+      try {
+        this.#window.contentView.removeChildView(view);
+      } catch {
+        // View may not be currently attached; ignore.
+      }
     }
 
     // Clear the partition's storage so a re-added profile with the same
     // name does not see the previous tenant's data. ADR-020 § "Remove a
     // profile" requires this destructive clear; UI confirmation is the
-    // caller's responsibility (Phase 1c.2 dialog).
-    const partitionSession = view.webContents.session;
-    partitionSession
-      .clearStorageData()
-      .catch((error) =>
-        console.warn(
-          "[ProfileViewManager] clearStorageData failed",
-          { profileId, message: error.message }
-        )
-      );
+    // caller's responsibility (Phase 1c.2 dialog). Resolved from the cached
+    // partition string, never through the view's webContents — that may be
+    // gone if the page destroyed it.
+    if (meta?.partition) {
+      session
+        .fromPartition(meta.partition)
+        .clearStorageData()
+        .catch((error) =>
+          console.warn(
+            "[ProfileViewManager] clearStorageData failed",
+            { profileId, message: error.message }
+          )
+        );
+    }
 
-    if (!view.webContents.isDestroyed()) {
-      view.webContents.close();
+    const wc = view?.webContents;
+    if (wc && !wc.isDestroyed()) {
+      wc.close();
     }
   }
 
   #showActive(profile) {
     if (profile.partition === LEGACY_PARTITION) {
-      // Profile 0 is the root window; just hide all overlays.
+      // Profile 0 is the root window; just hide all overlays. The pill
+      // stays put (it's not in #views) and is re-raised below.
       this.#hideAllOverlays();
+      this.#raiseChrome();
       return;
     }
     this.#hideAllOverlays();
@@ -358,10 +507,14 @@ class ProfileViewManager {
         "[ProfileViewManager] No view for active profile; nothing to show",
         { profileId: profile.id }
       );
+      this.#raiseChrome();
       return;
     }
     this.#applyBounds(view);
     this.#window.contentView.addChildView(view);
+    // Adding the profile view puts it on top; re-raise the pill so it stays
+    // above the active content.
+    this.#raiseChrome();
   }
 
   #hideAllOverlays() {
@@ -378,12 +531,91 @@ class ProfileViewManager {
 
   #applyBoundsToAll() {
     for (const view of this.#views.values()) this.#applyBounds(view);
+    this.#applyChromeBounds();
   }
 
   #applyBounds(view) {
+    // Profile views fill the whole content area — the switcher is a small
+    // bottom-left pill overlay, so nothing is inset.
     const [width, height] = this.#window.getContentSize();
     view.setBounds({ x: 0, y: 0, width, height });
+  }
+
+  // --- Switcher pill ---------------------------------------------------
+
+  #createChromeView() {
+    // The pill renders our own vanilla HTML/CSS and never touches Teams'
+    // DOM, so it can be fully hardened (contextIsolation + sandbox), unlike
+    // the profile views which need ReactHandler access.
+    const view = new WebContentsView({
+      webPreferences: {
+        preload: path.join(__dirname, "..", "profileSwitcher", "preload.js"),
+        contextIsolation: true,
+        sandbox: true,
+        nodeIntegration: false,
+      },
+    });
+    this.#chromeView = view;
+    // Transparent so only the pill (and, while open, the scrim + dropdown)
+    // paint; the rest of the view lets the Teams content show through.
+    view.setBackgroundColor("#00000000");
+    this.#applyChromeBounds();
+    this.#window.contentView.addChildView(view);
+    view.webContents.loadFile(
+      path.join(__dirname, "..", "profileSwitcher", "switcher.html")
+    );
+    // Push the initial profile state once the renderer is ready. The renderer
+    // also pulls state itself on load (via profile-list / profile-get-active),
+    // so this is belt-and-suspenders against push/load ordering.
+    view.webContents.once("did-finish-load", () => this.#pushSwitcherState());
+  }
+
+  #applyChromeBounds() {
+    if (!this.#chromeView) return;
+    const [width, height] = this.#window.getContentSize();
+    // Dropdown open: cover the whole content area (full-app scrim +
+    // click-anywhere dismiss; the upward dropdown is not clipped).
+    if (this.#chromeExpanded) {
+      this.#chromeView.setBounds({ x: 0, y: 0, width, height });
+      return;
+    }
+    // At rest: a small square flush to the window's bottom-left corner. The
+    // pill itself is drawn a few px inside it (see switcher.css).
+    const size = Math.min(SWITCHER_PILL_SIZE, width, height);
+    this.#chromeView.setBounds({
+      x: 0,
+      y: Math.max(0, height - size),
+      width: size,
+      height: size,
+    });
+  }
+
+  // Re-assert the pill as the topmost child. addChildView on an already
+  // attached view moves it to the top of the z-order.
+  #raiseChrome() {
+    if (!this.#chromeView) return;
+    try {
+      this.#window.contentView.addChildView(this.#chromeView);
+    } catch {
+      // View may be mid-teardown; ignore.
+    }
+  }
+
+  #pushSwitcherState() {
+    if (!this.#chromeView || this.#chromeView.webContents.isDestroyed()) {
+      return;
+    }
+    const active = this.#profilesManager.getActive();
+    this.#chromeView.webContents.send("profile-switcher-state", {
+      profiles: this.#profilesManager.list(),
+      activeId: active ? active.id : null,
+      // The Ctrl+Alt+1…5 pinned-profile chords live on the per-window menu
+      // (win.setMenu), which does not exist on macOS — don't advertise a
+      // shortcut that can never fire there.
+      shortcutsAvailable: process.platform !== "darwin",
+    });
   }
 }
 
 module.exports = ProfileViewManager;
+module.exports.SWITCHER_PILL_SIZE = SWITCHER_PILL_SIZE;

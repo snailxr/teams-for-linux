@@ -14,6 +14,10 @@ For configuration options, see [Configuration](configuration.md). For developmen
 - **Audio/Video**: Verify device selection in Teams settings
 - **Installation**: Use clean install and clear previous data
 
+## Performance Tuning
+
+When the app feels slow or heavy, seven configuration options are the first-line knobs to check. `disableGpu` turns off GPU compositing and hardware acceleration, which helps on broken graphics drivers and hurts otherwise. `cacheManagement.maxCacheSizeMB` (default 600) and `cacheManagement.cacheCheckIntervalMs` (default one hour) govern automatic cache cleanup, while `electronCLIFlags` passes arbitrary Chromium flags for tuning memory, GPU, or rendering behaviour. `appIdleTimeout` and `appIdleTimeoutCheckInterval` control how often idle state is polled, and `wayland.xwaylandOptimizations` affects GPU behaviour under XWayland. See [Configuration](configuration.md) for details on each option.
+
 ---
 
 ## Common Issues and Solutions
@@ -272,6 +276,33 @@ Both locations sit ahead of `/usr/share/applications` in `XDG_DATA_DIRS`, so the
 
 ---
 
+#### Issue: Blank "Waiting for network" screen behind a TLS-inspecting proxy
+
+**Description:** On a corporate network that intercepts TLS (a proxy re-signs every HTTPS
+connection with an internal CA), the window stays on a blank screen titled "Waiting for
+network" and never loads. Debug logs show repeated `net_error -202`
+(`ERR_CERT_AUTHORITY_INVALID`) handshake failures, often alongside AIA fetch errors, ending
+in `ERR_CONNECTION_CLOSED` for the main frame.
+
+**Potential Causes:**
+*   The corporate root CA is installed in the system store only. On Linux, Chromium and
+    Electron read a per-user NSS database, not the system OpenSSL store, so
+    `update-ca-certificates` does not reach the app on Debian and Ubuntu.
+*   The proxy serves an incomplete chain and the intermediate is not trusted locally either.
+
+**Solutions/Workarounds:**
+
+1.  **Import the CA into the NSS database:** see
+    [Certificate Management](certificate.md#linux-the-system-ca-store-is-not-enough) for the
+    `certutil` steps, the correct database path, and the Snap and Flatpak locations.
+
+2.  **On Fedora, RHEL and openSUSE:** `update-ca-trust` is sufficient, because those
+    distributions route NSS trust through `p11-kit-trust`.
+
+**Related GitHub Issues:** [Issue #2762](https://github.com/IsmaelMartinez/teams-for-linux/issues/2762)
+
+---
+
 #### Issue: Third-Party SSO Login Fails (e.g. Symantec VIP)
 
 **Description:** Users with third-party SSO providers like Symantec VIP see a broken or blank login page. Console logs may show `EvalError` or Content Security Policy violations referencing `strict-dynamic` or `nonce-` directives.
@@ -292,7 +323,7 @@ Since v2.7.13, report-only CSP headers are automatically stripped for all non-Te
 
 **Solutions/Workarounds:**
 
-1. Install `fido2-tools` on your system:
+1. Install `fido2-tools` on your system (the official deb and rpm packages list it as a recommended dependency, so most installs already have it):
     - Debian / Ubuntu: `sudo apt install fido2-tools`
     - Fedora: `sudo dnf install fido2-tools`
     - Arch: `sudo pacman -S libfido2`
@@ -339,7 +370,7 @@ Since v2.7.13, report-only CSP headers are automatically stripped for all non-Te
 
     Logs are scrubbed of credential IDs, challenges, user handles, PINs, and raw origins before writing. Origins appear as one of `login.microsoftonline.com | login.microsoft.com | login.live.com | other` and errors as coarse buckets (`NO_CREDENTIALS | BAD_PIN | TIMEOUT | CANCELLED | NOT_ALLOWED | SECURITY | INVALID | OTHER`).
 
-**Beta notes:** This feature is opt-in while hardware coverage is still being validated. The single-device restriction, assertion echo-offset heuristic, and PIN-prompt stderr detection are all areas under active validation. Please report hardware combinations (key model, Linux distribution, libfido2 version) that work or fail on the umbrella issue so we can plan the GA rollout.
+**Beta notes:** This feature is opt-in while hardware coverage is still being validated. The single-device restriction, assertion echo-offset heuristic, and PIN-prompt stderr detection are all areas under active validation. Starting the sign-in from the passkey button (without typing your email first) uses the key's resident credentials, which requires a key that supports CTAP 2.1 credential management; if the key holds credentials for more than one account on the site, that flow stops with an error, as an account picker is not implemented yet. Typing your email address first works in both cases. Please report hardware combinations (key model, Linux distribution, libfido2 version) that work or fail on the umbrella issue so we can plan the GA rollout.
 
 **Related GitHub Issues:** [Issue #802](https://github.com/IsmaelMartinez/teams-for-linux/issues/802), [PR #2357](https://github.com/IsmaelMartinez/teams-for-linux/pull/2357), [ADR 021](./development/adr/021-webauthn-fido2-linux.md).
 
@@ -400,7 +431,7 @@ Replace `<your-chrome-version>` with the Chrome version Teams for Linux reports.
     }
     ```
 
-   Known caveat: on the `electron` path, notifications currently render without the sender avatar. The `web` path gets Chromium to fetch the icon URL automatically; the `electron` path expects a data URL. This is tracked as a follow-up.
+   The `electron` path fetches sender avatars through the authenticated Teams session. If an avatar cannot be loaded, the notification still appears without it.
 
 **Related GitHub Issues:** [#2411](https://github.com/IsmaelMartinez/teams-for-linux/issues/2411)
 
