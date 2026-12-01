@@ -1,3 +1,5 @@
+"use strict";
+
 /**
  * MQTT Status Monitor
  *
@@ -8,7 +10,7 @@
  * because Teams' React internals don't expose presence services and the
  * Graph API /me/presence endpoint returns 403 (Teams token lacks Presence.Read
  * scope). When Microsoft changes their DOM structure, selectors will break.
- * See: docs-site/docs/development/research/graph-api-integration-research.md
+ * See: docs-site/docs/development/adr/030-graph-api-teams-session-token.md
  *
  * Status Detection Strategy:
  * 1. CSS selectors targeting known Teams presence elements
@@ -22,9 +24,12 @@
  */
 
 class MQTTStatusMonitor {
+	// Private: anything on `this` is reachable from page script (GHSA-58j7-22f8-6xqp).
+	#ipcRenderer = null;
+
 	init(config, ipcRenderer) {
 		this.config = config;
-		this.ipcRenderer = ipcRenderer;
+		this.#ipcRenderer = ipcRenderer;
 		this.lastStatus = null;
 		this.observer = null;
 		this.pollInterval = null;
@@ -40,11 +45,13 @@ class MQTTStatusMonitor {
 			{ keywords: ['available', 'online', 'green', 'presence-available', 'status-available'], code: 1 }
 		];
 
-		// Only start monitoring if MQTT is enabled or the macOS dock-icon
-		// status overlay needs the local status events
-		const dockIconWantsStatus =
-			config.media?.showStatusOnDockIcon && process.platform === 'darwin';
-		if (!config.mqtt?.enabled && !dockIconWantsStatus) {
+		// D-Bus status observation is explicitly opt-in, independently of MQTT.
+		const dbusEnabled = process.platform === 'linux' && config.dbusControl?.enabled === true;
+		// media.showStatusOnDockIcon asks for the presence overlay: the Dock on
+		// macOS, the tray icon on the platforms that have no Dock. Either way
+		// the monitor has to run, so there is no platform test here.
+		const statusOverlayWanted = config.media?.showStatusOnDockIcon === true;
+		if (!config.mqtt?.enabled && !dbusEnabled && !statusOverlayWanted) {
 			console.debug('Status monitoring disabled');
 			return;
 		}
@@ -114,8 +121,8 @@ class MQTTStatusMonitor {
 				console.debug(`Teams status changed: ${this.lastStatus} -> ${status}`);
 				this.lastStatus = status;
 
-				if (this.config.mqtt?.enabled) {
-					this.ipcRenderer.invoke('user-status-changed', {
+				if (this.config.mqtt?.enabled || (process.platform === 'linux' && this.config.dbusControl?.enabled === true)) {
+					this.#ipcRenderer.invoke('user-status-changed', {
 						data: { status: status }
 					});
 				}

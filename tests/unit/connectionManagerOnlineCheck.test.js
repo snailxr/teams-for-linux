@@ -190,10 +190,11 @@ describe('ConnectionManager did-fail-load retry scheduling', () => {
 	// Drives start() far enough to capture the registered did-fail-load handler.
 	// refresh() is stubbed out because start() kicks one off and the sweep is
 	// covered by the tests above.
-	function managerWithFakeWindow() {
+	function managerWithFakeWindow({ clearError } = {}) {
 		const ConnectionManager = require('../../app/connectionManager');
 		const manager = new ConnectionManager();
 		const listeners = {};
+		const clearCalls = [];
 		const window = {
 			isDestroyed: () => false,
 			setTitle() {},
@@ -201,6 +202,12 @@ describe('ConnectionManager did-fail-load retry scheduling', () => {
 				on(event, fn) { listeners[event] = fn; },
 				removeListener() {},
 				getURL: () => '',
+				session: {
+					async clearStorageData(options) {
+						clearCalls.push(options);
+						if (clearError) throw clearError;
+					},
+				},
 			},
 		};
 		manager.refresh = () => {};
@@ -210,7 +217,7 @@ describe('ConnectionManager did-fail-load retry scheduling', () => {
 		});
 		let scheduled = 0;
 		manager.debouncedRefresh = () => { scheduled += 1; };
-		return { didFailLoad: listeners['did-fail-load'], scheduledCount: () => scheduled };
+		return { didFailLoad: listeners['did-fail-load'], scheduledCount: () => scheduled, clearCalls };
 	}
 
 	// -7 is what a firewall dropping packets for an unallowed domain produces,
@@ -229,9 +236,113 @@ describe('ConnectionManager did-fail-load retry scheduling', () => {
 		assert.strictEqual(scheduledCount(), 0);
 	});
 
+	// A broken service worker left in the profile fails every navigation with
+	// ERR_FAILED, so retrying alone never recovers. Clear the workers once,
+	// keeping the rest of the storage that holds the sign-in.
+	it('clears service workers once and retries after a main-frame ERR_FAILED', async () => {
+		const { didFailLoad, scheduledCount, clearCalls } = managerWithFakeWindow();
+		didFailLoad({}, -2, 'ERR_FAILED', 'https://teams.cloud.microsoft/', true);
+		didFailLoad({}, -2, 'ERR_FAILED', 'https://teams.cloud.microsoft/', true);
+		await new Promise(setImmediate);
+		assert.deepStrictEqual(clearCalls, [{ storages: ['serviceworkers'] }]);
+		assert.strictEqual(scheduledCount(), 1);
+	});
+
+	it('does not retry when clearing service workers fails', async () => {
+		const { didFailLoad, scheduledCount, clearCalls } = managerWithFakeWindow({ clearError: new Error('boom') });
+		didFailLoad({}, -2, 'ERR_FAILED', 'https://teams.cloud.microsoft/', true);
+		await new Promise(setImmediate);
+		assert.strictEqual(clearCalls.length, 1);
+		assert.strictEqual(scheduledCount(), 0);
+	});
+
 	it('ignores sub-frame failures, which are routine on restricted networks', () => {
 		const { didFailLoad, scheduledCount } = managerWithFakeWindow();
 		didFailLoad({}, -7, 'ERR_TIMED_OUT', 'https://telemetry.example/', false);
 		assert.strictEqual(scheduledCount(), 0);
+	});
+});
+
+// A loaded page must survive a network drop or a suspend/resume: Teams keeps
+// working from its local cache, and reloading it while the network is still
+// down is what produced the blank window (#2611). Only a main-frame network
+// failure earns a reload.
+describe('ConnectionManager refresh on a loaded page', () => {
+	before(() => {
+		installElectronMock();
+	});
+
+	after(() => {
+		delete require.cache[electronPath];
+		delete require.cache[require.resolve('../../app/connectionManager')];
+	});
+
+	beforeEach(() => {
+		installElectronMock();
+		delete require.cache[require.resolve('../../app/connectionManager')];
+	});
+
+	function loadedManager() {
+		const ConnectionManager = require('../../app/connectionManager');
+		const manager = new ConnectionManager();
+		const listeners = {};
+		let reloads = 0;
+		const window = {
+			isDestroyed: () => false,
+			setTitle() {},
+			reload() { reloads += 1; },
+			webContents: {
+				on(event, fn) { listeners[event] = fn; },
+				removeListener() {},
+				getURL: () => 'https://teams.cloud.microsoft/v2/',
+			},
+		};
+		const realRefresh = manager.refresh;
+		manager.refresh = () => {};
+		manager.start('https://teams.cloud.microsoft', {
+			window,
+			config: { url: 'https://teams.cloud.microsoft' },
+		});
+		manager.refresh = realRefresh;
+		let online = true;
+		manager.isOnline = async () => online;
+		return {
+			refresh: (force) => manager.refresh(force),
+			setOnline: (value) => { online = value; },
+			didFailLoad: listeners['did-fail-load'],
+			reloadCount: () => reloads,
+		};
+	}
+
+	it('leaves a healthy page alone (e.g. on resume from sleep)', async () => {
+		const { refresh, reloadCount } = loadedManager();
+		await refresh();
+		assert.strictEqual(reloadCount(), 0);
+	});
+
+	it('reloads once after a main-frame network failure, then leaves it alone again', async () => {
+		const { refresh, didFailLoad, reloadCount } = loadedManager();
+		didFailLoad({}, -106, 'ERR_INTERNET_DISCONNECTED', 'https://teams.cloud.microsoft/', true);
+		await refresh();
+		assert.strictEqual(reloadCount(), 1);
+		await refresh();
+		assert.strictEqual(reloadCount(), 1, 'a successful reload must not queue another');
+	});
+
+	it('keeps the reload pending while the network is still down', async () => {
+		const { refresh, setOnline, didFailLoad, reloadCount } = loadedManager();
+		didFailLoad({}, -106, 'ERR_INTERNET_DISCONNECTED', 'https://teams.cloud.microsoft/', true);
+		setOnline(false);
+		await refresh();
+		assert.strictEqual(reloadCount(), 0);
+		setOnline(true);
+		await refresh();
+		assert.strictEqual(reloadCount(), 1, 'the failed page must still be reloaded once online');
+	});
+
+	it('always reloads on an explicit user request', async () => {
+		const { refresh, reloadCount } = loadedManager();
+		await refresh(true);
+		assert.strictEqual(reloadCount(), 1);
 	});
 });

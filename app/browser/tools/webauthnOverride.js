@@ -1,3 +1,5 @@
+"use strict";
+
 // app/browser/tools/webauthnOverride.js
 
 /**
@@ -10,9 +12,61 @@
  * Linux-only: on macOS/Windows, Electron's Chromium handles WebAuthn natively.
  */
 
+// Same allowlist the main process enforces, built from the same config, so a
+// ceremony relayed out of a login iframe is not blocked here after the main
+// process would have allowed it (#2931).
+const { buildAllowedOrigins } = require("../../webauthn/originAllowlist");
+const { NATIVE_ARG, NO_BACKEND_ARG } =require("../../webauthn/backendStatus");
+
+let neutralized = false;
+
+/**
+ * Hide WebAuthn from the page when the main process reports that no
+ * security-key backend will answer (see app/webauthn/backendStatus.js).
+ * Without it Microsoft's sign-in offers a security key and
+ * navigator.credentials.get({ publicKey }) never settles. Called from the top
+ * of preload.js, before any page script runs. Only public-key requests are
+ * refused, so password credentials keep working. Same approach as
+ * ms-wrappers' page-neutralize.js (MIT, 0xfcmartins/ms-wrappers).
+ * @param {string[]} [argv] - renderer command line
+ */
+function neutralizeIfNoBackend(argv = process.argv) {
+  if (neutralized || !argv.includes(NO_BACKEND_ARG)) return;
+  const credentials = navigator.credentials;
+  if (credentials?.get && credentials?.create) {
+    const originalGet = credentials.get.bind(credentials);
+    const originalCreate = credentials.create.bind(credentials);
+    const notSupported = () =>
+      Promise.reject(new DOMException("No security key backend in this app", "NotSupportedError"));
+    credentials.get = (options) => (options?.publicKey ? notSupported() : originalGet(options));
+    credentials.create = (options) => (options?.publicKey ? notSupported() : originalCreate(options));
+  }
+  delete globalThis.PublicKeyCredential;
+  delete globalThis.AuthenticatorAssertionResponse;
+  delete globalThis.AuthenticatorAttestationResponse;
+  neutralized = true;
+  console.info("[WEBAUTHN] No security key backend: WebAuthn hidden so sign-in offers another method");
+}
+
 function init(config, ipcRenderer) {
   if (process.platform !== "linux") {
     console.debug("[WEBAUTHN] Skipping: not Linux");
+    return;
+  }
+
+  // fido2-tools missing: routing to IPC would fail anyway, and the page
+  // should not be offered a key at all.
+  if (neutralized) {
+    console.debug("[WEBAUTHN] Skipping: no security key backend");
+    return;
+  }
+
+  // A security key is plugged in and no fido2-tools backend answers (the main
+  // process registers the IPC handlers only with fido2-tools), so leave
+  // navigator.credentials to Chromium's native WebAuthn. process.argv is
+  // synchronous and per renderer, so it also holds for profile views.
+  if (process.argv.includes(NATIVE_ARG)) {
+    console.debug("[WEBAUTHN] Skipping: native WebAuthn handles the security key");
     return;
   }
 
@@ -123,16 +177,12 @@ function init(config, ipcRenderer) {
   // Layer 2 relay: listen for postMessage from subframes that were injected
   // via executeJavaScript in the main process. This bridges the gap between
   // frames (no ipcRenderer) and the main process (needs IPC).
-  const ALLOWED_RELAY_ORIGINS = new Set([
-    "https://login.microsoftonline.com",
-    "https://login.microsoft.com",
-    "https://login.live.com",
-  ]);
+  const ALLOWED_RELAY_ORIGINS = buildAllowedOrigins(config?.auth?.webauthn?.extraOrigins);
 
   window.addEventListener("message", async (event) => {
     if (event.data?.type !== "webauthn-request") return;
     if (!ALLOWED_RELAY_ORIGINS.has(event.origin)) {
-      console.warn("[WEBAUTHN] Blocked relay: origin not allowed");
+      console.warn("[WEBAUTHN] Blocked relay: origin not allowed. If this is your federated IdP sign-in page, add it to auth.webauthn.extraOrigins.");
       return;
     }
     const { id, channel, data } = event.data;
@@ -344,4 +394,4 @@ function mapError(errorMessage) {
   return new DOMException(errorMessage, "NotAllowedError");
 }
 
-module.exports = { init };
+module.exports = { init, neutralizeIfNoBackend };

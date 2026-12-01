@@ -5,7 +5,7 @@ const assert = require('node:assert');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { encode: cborEncode, decode: cborDecode } = require('cbor-x');
+const { encode: cborEncode } = require('cbor-x');
 const { base64urlEncode, base64urlDecode, generateClientDataJSON, sanitizeForFido2 } = require('../../app/webauthn/helpers');
 
 // ─── Test helpers hoisted to module scope (replicas of fido2Backend.js logic) ──
@@ -570,8 +570,13 @@ const credentialResponse = {
 	userHandle: null,
 };
 
+// The tool is loaded by the preload with a plain CommonJS require, so its own
+// relative requires have to resolve from its real directory, not the test's.
+const TOOLS_DIR = path.join(__dirname, '..', '..', 'app', 'browser', 'tools');
+const requireFromTools = (id) => require(id.startsWith('.') ? path.resolve(TOOLS_DIR, id) : id);
+
 describe('WebAuthn main-frame override', () => {
-	const override = readFileSync(path.join(__dirname, '..', '..', 'app', 'browser', 'tools', 'webauthnOverride.js'), 'utf8');
+	const override = readFileSync(path.join(TOOLS_DIR, 'webauthnOverride.js'), 'utf8');
 
 	it('returns PublicKeyCredential instances for create and get', async () => {
 		class PublicKeyCredential {}
@@ -590,7 +595,8 @@ describe('WebAuthn main-frame override', () => {
 			console: { debug: () => {}, error: () => {}, info: () => {}, warn: () => {} },
 			module,
 			navigator: { credentials },
-			process: { platform: 'linux' },
+			process: { platform: 'linux', argv: [] },
+			require: requireFromTools,
 			window: { addEventListener: () => {} },
 		});
 		module.exports.init(
@@ -1051,5 +1057,614 @@ describe('getAssertion allowCredentials loop', () => {
 		} finally {
 			process.env.FIDO2_STUB_RK_LINES = saved;
 		}
+	});
+});
+
+// ─── Configurable login origins (issue #2931) ────────────────────────────────
+
+// Federated tenants sign in on their own IdP host, so the hardcoded Microsoft
+// allowlist blocked the ceremony outright. The gate lives in two places and
+// both have to honour the config, or a subframe relay stays blocked.
+describe('WebAuthn origin allowlist - auth.webauthn.extraOrigins', () => {
+	const webauthn = require('../../app/webauthn');
+	const overrideSrc = readFileSync(path.join(TOOLS_DIR, 'webauthnOverride.js'), 'utf8');
+
+	const MICROSOFT_ORIGINS = [
+		'https://login.microsoftonline.com',
+		'https://login.microsoft.com',
+		'https://login.live.com',
+	];
+	const CORPORATE_ORIGIN = 'https://sso.example.com';
+
+	// Drive the preload relay for real: build it with the given config, then
+	// dispatch a subframe message and report whether it reached IPC.
+	function loadRelay(extraOrigins) {
+		let messageListener;
+		const relayed = [];
+		const module = { exports: {} };
+
+		new vm.Script(overrideSrc, { filename: 'webauthnOverride.js' }).runInNewContext({
+			DOMException,
+			atob: () => '',
+			btoa: () => '',
+			console: { debug: () => {}, error: () => {}, info: () => {}, warn: () => {} },
+			module,
+			navigator: { credentials: { create: () => {}, get: () => {} } },
+			process: { platform: 'linux', argv: [] },
+			require: requireFromTools,
+			window: { addEventListener: (_type, listener) => { messageListener = listener; } },
+		});
+		module.exports.init(
+			{ auth: { webauthn: { enabled: true, extraOrigins } } },
+			{ invoke: async () => ({ success: true, data: credentialResponse }) },
+		);
+
+		return async function relayAccepts(origin) {
+			const before = relayed.length;
+			await messageListener({
+				origin,
+				data: { type: 'webauthn-request', id: 'request-id', channel: 'webauthn:get', data: {} },
+				source: { postMessage: () => relayed.push(origin) },
+			});
+			return relayed.length > before;
+		};
+	}
+
+	after(() => webauthn._applyExtraOrigins([]));
+
+	it('allows only the Microsoft origins when nothing is configured', async () => {
+		webauthn._applyExtraOrigins([]);
+		const relayAccepts = loadRelay([]);
+
+		for (const origin of MICROSOFT_ORIGINS) {
+			assert.ok(webauthn._isAllowedOrigin(origin), `${origin} should be allowed`);
+			assert.ok(await relayAccepts(origin), `relay should accept ${origin}`);
+		}
+		assert.ok(!webauthn._isAllowedOrigin(CORPORATE_ORIGIN));
+		assert.ok(!(await relayAccepts(CORPORATE_ORIGIN)));
+	});
+
+	it('allows a configured origin in the main allowlist and the relay', async () => {
+		webauthn._applyExtraOrigins([CORPORATE_ORIGIN]);
+		const relayAccepts = loadRelay([CORPORATE_ORIGIN]);
+
+		assert.ok(webauthn._isAllowedOrigin(CORPORATE_ORIGIN));
+		assert.ok(await relayAccepts(CORPORATE_ORIGIN));
+		// The Microsoft defaults are added to, never replaced.
+		assert.ok(webauthn._isAllowedOrigin('https://login.microsoftonline.com'));
+		assert.ok(await relayAccepts('https://login.microsoftonline.com'));
+	});
+
+	// An IdP off 443 has the port in its origin, so the configured entry needs it too.
+	it('keeps a non-default port and drops a redundant one', async () => {
+		webauthn._applyExtraOrigins(['https://sso.example.com:8443', 'https://idp.example.com:443']);
+		const relayAccepts = loadRelay(['https://sso.example.com:8443', 'https://idp.example.com:443']);
+
+		assert.ok(webauthn._isAllowedOrigin('https://sso.example.com:8443'));
+		assert.ok(await relayAccepts('https://sso.example.com:8443'));
+		assert.ok(!webauthn._isAllowedOrigin('https://sso.example.com'));
+		// :443 is the default, so the browser reports the origin without it.
+		assert.ok(webauthn._isAllowedOrigin('https://idp.example.com'));
+		assert.ok(await relayAccepts('https://idp.example.com'));
+	});
+
+	// Exact match only: neither a sibling host nor a subdomain of a configured
+	// origin may ride in on it.
+	it('still blocks an origin that was not configured', async () => {
+		webauthn._applyExtraOrigins([CORPORATE_ORIGIN]);
+		const relayAccepts = loadRelay([CORPORATE_ORIGIN]);
+
+		const blocked = [
+			'https://evil.example.com',
+			'https://sso.example.com.evil.test',
+			'https://idp.sso.example.com',
+			'http://sso.example.com',
+		];
+		for (const origin of blocked) {
+			assert.ok(!webauthn._isAllowedOrigin(origin), `${origin} should be blocked`);
+			assert.ok(!(await relayAccepts(origin)), `relay should block ${origin}`);
+		}
+	});
+
+	it('ignores malformed entries instead of allowing them', async () => {
+		const malformed = [
+			'sso.example.com',
+			'http://sso.example.com',
+			'https://*.example.com',
+			'https://sso.example.com/login',
+			'https://user:pw@sso.example.com',
+			'',
+			'   ',
+			42,
+			null,
+		];
+		webauthn._applyExtraOrigins(malformed);
+		const relayAccepts = loadRelay(malformed);
+
+		for (const entry of malformed) {
+			if (typeof entry !== 'string') continue;
+			assert.ok(!webauthn._isAllowedOrigin(entry), `${entry} should not be allowed`);
+			assert.ok(!(await relayAccepts(entry)), `relay should block ${entry}`);
+		}
+		// A path or credentials mistake must not be quietly promoted to its origin.
+		assert.ok(!webauthn._isAllowedOrigin(CORPORATE_ORIGIN));
+		assert.ok(!(await relayAccepts(CORPORATE_ORIGIN)));
+		// The Microsoft defaults survive a config full of junk.
+		assert.ok(webauthn._isAllowedOrigin('https://login.live.com'));
+		assert.ok(await relayAccepts('https://login.live.com'));
+	});
+
+	it('accepts a non-array config without throwing', () => {
+		webauthn._applyExtraOrigins('https://sso.example.com');
+		assert.ok(webauthn._isAllowedOrigin('https://login.live.com'));
+		assert.ok(!webauthn._isAllowedOrigin(CORPORATE_ORIGIN));
+	});
+});
+
+// ─── Hint for a skipped sign-in subframe (issue #3008) ────────────────────────
+
+// A frame outside the allowlist falls through to Chromium's own WebAuthn and the
+// PIN prompt never appears, so the log has to point at extraOrigins.
+describe('WebAuthn subframe injection - skipped origin hint', () => {
+	const log = require('../../app/webauthn/log');
+
+	// A private copy of app/webauthn, so the once-per-session flag starts unset.
+	function freshWebauthn() {
+		const indexPath = require.resolve('../../app/webauthn');
+		const saved = require.cache[indexPath];
+		delete require.cache[indexPath];
+		try {
+			return require('../../app/webauthn');
+		} finally {
+			require.cache[indexPath] = saved;
+		}
+	}
+
+	function captureLogs(t) {
+		const lines = { info: [], debug: [] };
+		t.mock.method(console, 'info', (...args) => lines.info.push(args));
+		t.mock.method(console, 'debug', (...args) => lines.debug.push(args));
+		return lines;
+	}
+
+	after(() => log.setDebug(false));
+
+	// An IdP host identifies the tenant and debug logs get pasted into issues,
+	// so the hint carries only fixed text, even with the debug flag on.
+	it('logs the extraOrigins hint without the origin', (t) => {
+		log.setDebug(true);
+		const webauthn = freshWebauthn();
+		const lines = captureLogs(t);
+
+		webauthn._injectIntoFrame({ url: 'https://sso.example.com/adfs/ls' });
+
+		assert.strictEqual(lines.info.length, 1);
+		const [message, fields, ...rest] = lines.info[0];
+		assert.strictEqual(message, '[WEBAUTHN] Skipped a subframe outside the login allowlist');
+		assert.deepStrictEqual(Object.keys(fields), ['hint']);
+		assert.match(fields.hint, /auth\.webauthn\.extraOrigins/);
+		assert.strictEqual(rest.length, 0);
+		assert.strictEqual(lines.debug.length, 0);
+	});
+
+	// Once per origin rather than once per session, so an unrelated Teams iframe
+	// that loads first cannot use up the hint before the sign-in frame appears.
+	it('logs once per distinct skipped origin', (t) => {
+		log.setDebug(false);
+		const webauthn = freshWebauthn();
+		const lines = captureLogs(t);
+
+		webauthn._injectIntoFrame({ url: 'https://statics.teams.cdn.office.net/frame' });
+		webauthn._injectIntoFrame({ url: 'https://sso.example.com/adfs/ls' });
+		webauthn._injectIntoFrame({ url: 'https://sso.example.com/adfs/ls?step=2' });
+
+		assert.strictEqual(lines.info.length, 2);
+	});
+
+	it('stays quiet for opaque frames such as about:blank', (t) => {
+		log.setDebug(true);
+		const webauthn = freshWebauthn();
+		const lines = captureLogs(t);
+
+		webauthn._injectIntoFrame({ url: 'about:blank' });
+		webauthn._injectIntoFrame({ url: 'data:text/html,<p>x</p>' });
+
+		assert.strictEqual(lines.info.length, 0);
+		assert.strictEqual(lines.debug.length, 0);
+	});
+});
+
+// ─── Driving the real IPC handler with stubbed modules ────────────────────────
+
+/**
+ * Load a private copy of app/webauthn with electron and its sibling modules
+ * replaced by `stubbed` (module path to exports), so invoking a handler
+ * exercises the real code without a BrowserWindow or a fido2-tools spawn. The
+ * stubs go in and come straight back out: the copy binds them at require
+ * time, and the other describes in this file keep the real modules.
+ */
+function loadWebauthnWith(stubbed) {
+	const indexPath = require.resolve('../../app/webauthn');
+	const saved = new Map();
+	for (const modulePath of [...Object.keys(stubbed), indexPath]) {
+		saved.set(modulePath, require.cache[modulePath]);
+	}
+	for (const [modulePath, exports] of Object.entries(stubbed)) {
+		require.cache[modulePath] = { id: modulePath, filename: modulePath, loaded: true, exports };
+	}
+	delete require.cache[indexPath];
+	try {
+		return require('../../app/webauthn');
+	} finally {
+		for (const [modulePath, entry] of saved) {
+			if (entry) require.cache[modulePath] = entry;
+			else delete require.cache[modulePath];
+		}
+	}
+}
+
+describe('WebAuthn missing key - wait for one before the PIN', () => {
+	const ORIGIN = 'https://login.microsoftonline.com';
+	const CANCELLED = 'Operation cancelled by user';
+	const NO_DEVICE = 'No FIDO2 hardware device found';
+	const handlers = new Map();
+	const prompts = [];
+	let devices = [];
+	let backendCalls = 0;
+	let pinCalls = 0;
+	let cancelInsertPrompt = false;
+	let cancelDuringDiscovery = false;
+
+	const webauthnMain = loadWebauthnWith({
+		[require.resolve('electron')]: {
+			BrowserWindow: { fromWebContents: () => null },
+			ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+			webFrameMain: { fromId: () => null },
+		},
+		[require.resolve('../../app/webauthn/fido2Backend')]: {
+			CANCELLED_MESSAGE: CANCELLED,
+			NO_DEVICE_MESSAGE: NO_DEVICE,
+			isAvailable: async () => true,
+			discoverDevices: async () => {
+				// A Cancel clicked while the discovery call itself is in flight,
+				// and the key turning up in that same call.
+				if (cancelDuringDiscovery && prompts.length > 0) {
+					cancelDuringDiscovery = false;
+					prompts.at(-1).cancel();
+					return ['/dev/hidraw0'];
+				}
+				return devices;
+			},
+			getAssertion: async () => { backendCalls++; return {}; },
+		},
+		[require.resolve('../../app/webauthn/touchPrompt')]: {
+			showTouchPrompt: (onCancel, view = 'touch') => {
+				const prompt = { view, cancel: onCancel, dismissed: false, dismiss: () => { prompt.dismissed = true; } };
+				prompts.push(prompt);
+				if (view === 'insert' && cancelInsertPrompt) onCancel();
+				return prompt;
+			},
+		},
+		[require.resolve('../../app/webauthn/pinDialog')]: {
+			requestPinPreCollect: async () => { pinCalls++; return '1234'; },
+			requestPinModal: async () => '1234',
+		},
+	});
+
+	// A discoverable get, so the PIN would be collected first if nothing
+	// checked for the key.
+	const invokeGet = () => handlers.get('webauthn:get')(
+		{ senderFrame: { origin: ORIGIN }, sender: { getURL: () => ORIGIN } },
+		{ challenge: 'Y2hhbGxlbmdl', rpId: 'example.com', userVerification: 'required', allowCredentials: [] },
+	);
+
+	before(async () => {
+		await webauthnMain.initialize(null, { auth: { webauthn: { enabled: true } } });
+	});
+
+	it('shows no insert prompt when a key is already plugged in', async () => {
+		devices = ['/dev/hidraw0'];
+		prompts.length = 0;
+
+		const result = await invokeGet();
+
+		assert.strictEqual(result.success, true);
+		assert.deepStrictEqual(prompts.map((p) => p.view), ['touch']);
+	});
+
+	it('waits under an insert prompt and carries on once a key appears', async () => {
+		devices = [];
+		prompts.length = 0;
+		backendCalls = 0;
+		pinCalls = 0;
+		const pending = invokeGet();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.deepStrictEqual(prompts.map((p) => p.view), ['insert']);
+		assert.strictEqual(pinCalls, 0, 'the PIN must not be asked for before a key is there');
+
+		devices = ['/dev/hidraw0'];
+		const result = await pending;
+
+		assert.strictEqual(result.success, true);
+		assert.strictEqual(prompts[0].dismissed, true);
+		assert.strictEqual(pinCalls, 1);
+		assert.strictEqual(backendCalls, 1);
+	});
+
+	it('reports a cancel from the insert prompt as a cancel, not a failure', async () => {
+		devices = [];
+		prompts.length = 0;
+		backendCalls = 0;
+		cancelInsertPrompt = true;
+		try {
+			const result = await invokeGet();
+
+			assert.strictEqual(result.success, false);
+			assert.strictEqual(result.error, CANCELLED);
+			assert.strictEqual(prompts[0].dismissed, true);
+			assert.strictEqual(backendCalls, 0);
+		} finally {
+			cancelInsertPrompt = false;
+		}
+	});
+
+	it('does not ask for the PIN when the cancel lands while discovery is running', async () => {
+		devices = [];
+		prompts.length = 0;
+		pinCalls = 0;
+		cancelDuringDiscovery = true;
+
+		const result = await invokeGet();
+
+		assert.strictEqual(result.success, false);
+		assert.strictEqual(result.error, CANCELLED);
+		assert.strictEqual(pinCalls, 0);
+		assert.deepStrictEqual(prompts.map((p) => p.view), ['insert']);
+	});
+
+	it('gives up with the no-device error once the wait runs past its deadline', async (t) => {
+		devices = [];
+		prompts.length = 0;
+		pinCalls = 0;
+		t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+		try {
+			const pending = invokeGet();
+			await new Promise((resolve) => setImmediate(resolve));
+			t.mock.timers.tick(61_000);
+			const result = await pending;
+
+			assert.strictEqual(result.success, false);
+			assert.strictEqual(result.error, NO_DEVICE);
+			assert.strictEqual(pinCalls, 0);
+			assert.strictEqual(prompts[0].dismissed, true);
+		} finally {
+			t.mock.timers.reset();
+		}
+	});
+});
+
+// ─── The combined origin gate on a relayed ceremony (issue #2931) ─────────────
+
+// handleWebauthnRequest() checks BOTH the IPC sender's origin and the inner
+// frame's origin. Nothing asserted on that pairing, so the AND could quietly
+// become an OR. These tests drive the real IPC handler registered by
+// initialize() and pin the three topologies a federated tenant can hit.
+describe('WebAuthn IPC gate - relayed ceremony origins', () => {
+	const CORPORATE_ORIGIN = 'https://sso.example.com';
+	const MICROSOFT_LOGIN_ORIGIN = 'https://login.microsoftonline.com';
+	const TEAMS_ORIGIN = 'https://teams.microsoft.com';
+
+	const handlers = new Map();
+	const backendCalls = [];
+
+	const webauthnMain = loadWebauthnWith({
+		[require.resolve('electron')]: {
+			BrowserWindow: { fromWebContents: () => null },
+			ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+			webFrameMain: { fromId: () => null },
+		},
+		[require.resolve('../../app/webauthn/fido2Backend')]: {
+			CANCELLED_MESSAGE: 'Operation cancelled by user',
+			isAvailable: async () => true,
+			discoverDevices: async () => ['/dev/hidraw0'],
+			createCredential: async (options) => { backendCalls.push(options); return credentialResponse; },
+			getAssertion: async (options) => { backendCalls.push(options); return credentialResponse; },
+		},
+		[require.resolve('../../app/webauthn/touchPrompt')]: {
+			showTouchPrompt: () => ({ dismiss: () => {} }),
+		},
+		[require.resolve('../../app/webauthn/pinDialog')]: {
+			requestPinPreCollect: async () => '1234',
+			requestPinModal: async () => '1234',
+		},
+	});
+
+	// A get with a non-empty allowCredentials and no required user verification
+	// skips PIN collection, so the request reaches the gate and then the backend.
+	const GET_OPTIONS = {
+		challenge: 'Y2hhbGxlbmdl',
+		rpId: 'example.com',
+		userVerification: 'preferred',
+		allowCredentials: [{ id: 'Y3JlZA', type: 'public-key' }],
+	};
+
+	/**
+	 * Invoke the real webauthn:get handler the way the IPC layer would.
+	 * @param {string} senderOrigin - origin of the main frame that sent the IPC
+	 * @param {string} [frameOrigin] - origin of the subframe that started the
+	 *   ceremony; omitted for a non-relayed, main-frame ceremony
+	 */
+	async function invokeGet(senderOrigin, frameOrigin) {
+		backendCalls.length = 0;
+		const event = { senderFrame: { origin: senderOrigin }, sender: { getURL: () => senderOrigin } };
+		const options = frameOrigin ? { ...GET_OPTIONS, frameOrigin } : { ...GET_OPTIONS };
+		return handlers.get('webauthn:get')(event, options);
+	}
+
+	before(async () => {
+		await webauthnMain.initialize(null, {
+			auth: { webauthn: { enabled: true, extraOrigins: [CORPORATE_ORIGIN] } },
+		});
+		assert.ok(handlers.has('webauthn:get'), 'webauthn:get handler should be registered');
+	});
+
+	// Topology 2: the corporate IdP runs in an iframe inside a Microsoft login
+	// page. The sender is a built-in origin, the inner frame is the configured
+	// one, so both halves of the gate pass and the key signs the inner origin.
+	it('allows a relay from a Microsoft login page into a configured extra origin', async () => {
+		const result = await invokeGet(MICROSOFT_LOGIN_ORIGIN, CORPORATE_ORIGIN);
+
+		assert.strictEqual(result.success, true);
+		assert.strictEqual(backendCalls.length, 1);
+		// The assertion is signed for the frame that called navigator.credentials.
+		assert.strictEqual(backendCalls[0].origin, CORPORATE_ORIGIN);
+		assert.strictEqual(backendCalls[0].topOrigin, MICROSOFT_LOGIN_ORIGIN);
+	});
+
+	// Topology 3: the same corporate IdP in an iframe inside the Teams SPA.
+	// This stays blocked ON PURPOSE. teams.microsoft.com is not on the allowlist
+	// and never has been, so the same block already applies to a Microsoft login
+	// iframe hosted there; it is not a regression introduced by extraOrigins.
+	// Loosening it would mean trusting the Teams origin as an IPC sender, which
+	// lets anything running in the Teams SPA drive the security key. That is a
+	// deliberate security decision, taken outside this config option.
+	it('blocks a relay whose sender origin is the Teams SPA, even for a configured frame origin', async () => {
+		const result = await invokeGet(TEAMS_ORIGIN, CORPORATE_ORIGIN);
+
+		assert.strictEqual(result.success, false);
+		assert.match(result.error, /SecurityError/);
+		assert.strictEqual(backendCalls.length, 0, 'the security key must never be reached');
+	});
+
+	// The gate is an AND in both directions: an allowlisted sender cannot lend
+	// its standing to an unconfigured inner frame.
+	it('blocks a relay into an unconfigured frame origin from an allowed sender', async () => {
+		const result = await invokeGet(MICROSOFT_LOGIN_ORIGIN, 'https://evil.example.com');
+
+		assert.strictEqual(result.success, false);
+		assert.match(result.error, /SecurityError/);
+		assert.strictEqual(backendCalls.length, 0);
+	});
+
+	// Topology 1: the corporate IdP is the top-level page, which is what #2931
+	// actually reports. Sender and frame origin are the same configured origin.
+	it('allows a non-relayed ceremony whose sender is a configured extra origin', async () => {
+		const result = await invokeGet(CORPORATE_ORIGIN);
+
+		assert.strictEqual(result.success, true);
+		assert.strictEqual(backendCalls.length, 1);
+		assert.strictEqual(backendCalls[0].origin, CORPORATE_ORIGIN);
+		assert.strictEqual(backendCalls[0].topOrigin, CORPORATE_ORIGIN);
+	});
+
+	it('blocks a non-relayed ceremony from an origin that was never configured', async () => {
+		const result = await invokeGet(TEAMS_ORIGIN);
+
+		assert.strictEqual(result.success, false);
+		assert.match(result.error, /SecurityError/);
+		assert.strictEqual(backendCalls.length, 0);
+	});
+});
+
+// ─── Browser backend: the page's abort reaches the browser (PR #3260 review) ──
+
+// Without an abort signal, a page that reloaded or navigated mid-ceremony left
+// the browser window open until the user closed it or it timed out, and the
+// backend refused every new request as already open meanwhile.
+describe('WebAuthn browser backend - abort when the page goes away', () => {
+	const { EventEmitter } = require('node:events');
+	const ORIGIN = 'https://login.microsoftonline.com';
+	const CANCELLED = 'Operation cancelled by user';
+	const handlers = new Map();
+	const quitListeners = [];
+	let quitCalls = 0;
+	let pending = null;
+
+	const webauthnMain = loadWebauthnWith({
+		[require.resolve('electron')]: {
+			app: {
+				on: (name, listener) => { if (name === 'before-quit') quitListeners.push(listener); },
+				quit: () => { quitCalls++; },
+			},
+			BrowserWindow: { fromWebContents: () => null },
+			ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+			webFrameMain: { fromId: () => null },
+		},
+		[require.resolve('../../app/webauthn/fido2Backend')]: {
+			CANCELLED_MESSAGE: CANCELLED,
+			isAvailable: async () => true,
+		},
+		[require.resolve('../../app/webauthn/backendStatus')]: {
+			backendName: () => 'browser',
+			findBrowser: () => '/usr/bin/fake-browser',
+		},
+		// Stands in for the real backend: settles when aborted, or when the
+		// test resolves it.
+		[require.resolve('../../app/webauthn/browserBackend')]: {
+			getAssertion: (options) => new Promise((resolve, reject) => {
+				pending = { signal: options.abortSignal, resolve };
+				options.abortSignal.addEventListener('abort', () => reject(new Error(CANCELLED)), { once: true });
+			}),
+		},
+	});
+
+	const makeSender = () => Object.assign(new EventEmitter(), { isDestroyed: () => false });
+	const invokeGet = (sender) => handlers.get('webauthn:get')(
+		{ senderFrame: { origin: ORIGIN }, sender },
+		{ challenge: 'Y2hhbGxlbmdl', rpId: 'example.com', allowCredentials: [] },
+	);
+	const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+	before(async () => {
+		await webauthnMain.initialize(null, { auth: { webauthn: { enabled: true, backend: 'browser' } } });
+		assert.ok(handlers.has('webauthn:get'), 'webauthn:get handler should be registered');
+		assert.strictEqual(quitListeners.length, 1, 'a before-quit listener should be registered');
+	});
+
+	it('aborts when the main frame starts loading another document', async () => {
+		const sender = makeSender();
+		const result = invokeGet(sender);
+		sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false, url: 'https://teams.microsoft.com/' });
+		assert.strictEqual((await result).success, false);
+		assert.strictEqual(pending.signal.reason, 'page-navigated');
+	});
+
+	it('keeps going when a login iframe navigates, or the page changes only its URL', async () => {
+		const sender = makeSender();
+		const result = invokeGet(sender);
+		sender.emit('did-start-navigation', { isMainFrame: false, isSameDocument: false, url: 'https://login.live.com/' });
+		sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true, url: `${ORIGIN}/#step2` });
+		assert.strictEqual(pending.signal.aborted, false);
+		pending.resolve({ credentialId: 'Y3JlZA' });
+		assert.strictEqual((await result).success, true);
+	});
+
+	it('aborts when the page is closed, and removes its listeners afterwards', async () => {
+		const sender = makeSender();
+		const result = invokeGet(sender);
+		sender.emit('destroyed');
+		assert.strictEqual((await result).success, false);
+		assert.strictEqual(pending.signal.reason, 'page-closed');
+		assert.strictEqual(sender.listenerCount('did-start-navigation'), 0);
+		assert.strictEqual(sender.listenerCount('destroyed'), 0);
+	});
+
+	it('on quit, aborts the open request and quits once it has cleaned up', async () => {
+		const result = invokeGet(makeSender());
+		let prevented = false;
+		quitListeners[0]({ preventDefault: () => { prevented = true; } });
+		assert.strictEqual(prevented, true, 'quit waits for the browser and the profile');
+		assert.strictEqual(pending.signal.reason, 'app-quit');
+		assert.strictEqual((await result).success, false);
+		const before = quitCalls;
+		await tick();
+		await tick();
+		assert.strictEqual(quitCalls, before + 1, 'quit resumes after cleanup');
+	});
+
+	it('leaves quit alone when no request is open', () => {
+		let prevented = false;
+		quitListeners[0]({ preventDefault: () => { prevented = true; } });
+		assert.strictEqual(prevented, false);
 	});
 });

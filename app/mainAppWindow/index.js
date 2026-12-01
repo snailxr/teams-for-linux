@@ -14,14 +14,36 @@ const login = require("../login");
 const customCSS = require("../customCSS");
 const Menus = require("../menus");
 const { SpellCheckProvider } = require("../spellCheckProvider");
+const { writeStoredOption } = require("../config/renames");
 const { execFile } = require("node:child_process");
 const TrayIconChooser = require("../browser/tools/trayIconChooser");
 require("../appConfiguration");
 const ConnectionManager = require("../connectionManager");
 const ssoPasswordPrefill = require("../ssoPasswordPrefill");
 const BrowserWindowManager = require("../mainAppWindow/browserWindowManager");
+const deepLinkRouter = require("./deepLinkRouter");
+const { DeferredDeepLink } = require("./deferredDeepLink");
+const { resolveLaunchUrl } = require("./protocolLink");
 const os = require("node:os");
 const path = require("node:path");
+const { installProfileWindowOpenHandler } = require("./profileWindowOpenPolicy");
+const { reloadIfSignedOut } = require("./signOutReload");
+const { isSafeExternalUrl, schemeOf } = require("../helpers/externalUrl");
+// Host lists and matchers (including the Microsoft Cloud App Security proxy
+// handling) live in helpers/teamsHosts.js.
+const {
+  isTeamsContentUrl,
+  isAuthLoginUrl,
+  isTrustedAuthSource,
+  isAuthCookieDomain,
+} = require("../helpers/teamsHosts");
+const { keepMsalEncryptionCookiePersistent } = require("./msalCookiePersistence");
+const { isUrlPreviewRequest } = require("./urlPreviewBlock");
+const {
+  isDocumentPictureInPictureRequest,
+  documentPictureInPictureWindows,
+  lockDocumentPictureInPictureWindow,
+} = require("./documentPictureInPicture");
 
 const DEFAULT_SCREEN_SHARING_THUMBNAIL_CONFIG = {
   enabled: true,
@@ -46,12 +68,30 @@ let streamSelector;
 let screenSharingService = null;
 let connectionManager = null;
 let menus = null;
+let browserWindowManager = null;
+// Page title of the profile view currently shown over the root window, or
+// null while Profile 0 is (see setTitleOverride).
+let titleOverride = null;
 
 const isMac = os.platform() === "darwin";
 
 function setupScreenSharing(selectedSource) {
   screenSharingService.setSelectedSource(selectedSource);
   createScreenSharePreviewWindow();
+}
+
+// Install the profile-view window-open policy on a webContents (a profile
+// view or one of its descendants). Teams deep links load into
+// `loadTargetWebContents` — the originating profile view — never the root
+// window, which is a different profile. Profile views previously had no
+// handler at all; see profileWindowOpenPolicy.js for what is deliberately
+// still left on Electron's default and why.
+function bindWindowOpenHandler(targetWebContents, loadTargetWebContents, activate) {
+  installProfileWindowOpenHandler(targetWebContents, {
+    config,
+    loadTargetWebContents,
+    activate,
+  });
 }
 
 // Register the in-app screen-share picker on a given session. `setDisplayMediaRequestHandler`
@@ -215,31 +255,6 @@ function createScreenSharePreviewWindow() {
   });
 }
 
-// Microsoft Cloud App Security proxy suffix. Tenants that route Teams
-// through Defender for Cloud Apps (MCAS) load and store cookies at
-// `*.mcas.ms` rather than the underlying Microsoft domain. Strip the
-// suffix before matching against AUTH_DOMAINS / TEAMS_DOMAINS so the
-// proxied flavour is treated the same as the canonical hostname.
-const MCAS_SUFFIX = '.mcas.ms';
-function stripMcasSuffix(hostname) {
-  return hostname.endsWith(MCAS_SUFFIX)
-    ? hostname.slice(0, -MCAS_SUFFIX.length)
-    : hostname;
-}
-
-// Microsoft auth domains whose cookies should be checked/cleaned
-const AUTH_DOMAINS = [
-  'login.microsoftonline.com',
-  'login.microsoft.com',
-  'teams.microsoft.com',
-  'teams.cloud.microsoft',
-  'microsoft.com',
-  'office.com',
-  'office365.com',
-  'live.com',
-  'microsoftonline.com',
-];
-
 // Azure AD / MSAL / SharePoint auth cookie names
 const AUTH_COOKIE_NAMES = new Set([
   'ESTSAUTH',
@@ -266,7 +281,6 @@ const AUTH_LOCAL_STORAGE_PATTERNS = [
   'tmp.auth.v1.', 'refresh_token', 'msal.token', 'msal.',
   'EncryptionKey', 'authSessionId', 'LogoutState',
   'accessToken', 'idtoken', 'Account', 'Authority', 'ClientInfo',
-  'secure_teams_'
 ];
 
 /**
@@ -282,9 +296,7 @@ async function cleanExpiredAuthCookies(windowSession, forceCleanAll = false) {
     const nowSeconds = Date.now() / 1000;
 
     const authCookies = allCookies.filter(cookie => {
-      const domain = stripMcasSuffix((cookie.domain || '').replace(/^\./, ''));
-      const isAuthDomain = AUTH_DOMAINS.some(d => domain === d || domain.endsWith('.' + d));
-      return isAuthDomain && AUTH_COOKIE_NAMES.has(cookie.name);
+      return isAuthCookieDomain(cookie.domain) && AUTH_COOKIE_NAMES.has(cookie.name);
     });
 
     const expired = authCookies.filter(c => c.expirationDate && c.expirationDate < nowSeconds);
@@ -325,51 +337,6 @@ async function cleanExpiredAuthCookies(windowSession, forceCleanAll = false) {
   }
 }
 
-// Some localStorage tokens get encrypted by a Session cookie 'msal.cache.encryption'.
-// Electron drops this cookie on process exits, so the encrypted tokens can't be decrypted anymore
-// This forces a fresh login on every start (#2681)
-// Set an expiration date for the cookie to promote it from a session cookie, so it survives restarts
-const MSAL_ENCRYPTION_COOKIE = 'msal.cache.encryption';
-function keepMsalEncryptionCookiePersistent(windowSession) {
-  // undefined counts as enabled: a partial auth block in config.json replaces
-  // the defaults wholesale and must not silently disable this fix (#2722)
-  if (config?.auth?.keepMsalCacheEncryptionCookie?.enabled === false) return;
-  windowSession.cookies.on('changed', (_event, cookie, _cause, removed) => {
-    if (removed || cookie.name !== MSAL_ENCRYPTION_COOKIE || !cookie.session) {
-      return;
-    }
-
-    const bareDomain = (cookie.domain || '').replace(/^\./, '');
-    if (!bareDomain) return;
-    const url = `${cookie.secure ? 'https' : 'http'}://${bareDomain}${cookie.path || '/'}`;
-
-    // Get the days to keep the cookie from the config.
-    // If no value is set or the value is outside of 1 and 400 or not a number set it to 400
-    let keepMsalEncryptionDays = config?.auth?.keepMsalCacheEncryptionCookie?.days ?? 400;
-    if(keepMsalEncryptionDays > 400 || keepMsalEncryptionDays < 1 || Number.isNaN(keepMsalEncryptionDays)) keepMsalEncryptionDays = 400;
-
-    // Preserve the original attributes exactly, only add an expiry.
-    const details = {
-      url,
-      name: cookie.name,
-      value: cookie.value,
-      path: cookie.path,
-      secure: cookie.secure,
-      httpOnly: cookie.httpOnly,
-      sameSite: cookie.sameSite,
-      // Keep the Cookie for 400 days
-      expirationDate: Math.floor(Date.now() / 1000) + (keepMsalEncryptionDays * 24 * 60 * 60),
-    };
-    if ((cookie.domain || '').startsWith('.')) {
-      details.domain = cookie.domain;
-    }
-
-    windowSession.cookies.set(details)
-      .then(() => console.debug('[AUTH_RECOVERY] Promoted msal.cache.encryption cookie to persistent (survives restart)'))
-      .catch((err) => console.warn('[AUTH_RECOVERY] Failed to persist msal.cache.encryption cookie:', err.message));
-  });
-}
-
 // Always-on auth-failure signatures. MSAL reports an interaction-required error
 // only when a silent token refresh genuinely fails, so it is a reliable signal to
 // recover on. It surfaces in two spellings: the MSAL class name
@@ -389,8 +356,6 @@ const AUTH_FAILURE_PATTERNS = ['InteractionRequired', 'interaction_required'];
 // clear-and-reload on its own. Recovery from a UPR happens only through an
 // explicit user action (the banner click, or the mid-call prompt).
 const OPT_IN_AUTH_FAILURE_PATTERNS = ['Uncaught Error: UPR:'];
-// Only trust auth failure signals from Teams/Microsoft origins
-const TRUSTED_AUTH_SOURCES = ['teams.cloud.microsoft', 'teams.microsoft.com', 'login.microsoftonline.com'];
 // Loop guard for the automatic clear-and-reload. A cooldown rather than a
 // single-shot flag: a long-running app can hit a second stale session hours
 // after the first recovery (observed in the field: recovery at 10:55, the
@@ -460,9 +425,10 @@ function maybeScheduleAuthRecovery(message, sourceId) {
   const isOptInWorkerSignal = isWorkerUpr;
   if (!isReliableSignal && !isOptInWorkerSignal) return;
 
-  // Verify the message originates from a trusted Microsoft source
+  // Only trust auth failure signals from Teams/Microsoft origins. An empty
+  // source (no script URL) is let through.
   const source = sourceId || '';
-  if (source && !TRUSTED_AUTH_SOURCES.some(s => source.includes(s))) return;
+  if (source && !isTrustedAuthSource(source)) return;
 
   // Record the signal even while recovery is cooling down or a call is
   // active, so the login-popup interception can still correlate against a
@@ -511,6 +477,16 @@ let firstMidCallWorkerSignalAt = 0;
 let reauthPromptShownForCall = false;
 let reauthPromptOpen = false;
 let recoveryQueuedForCallEnd = false;
+// A deep link the SPA declined during a call: the fallback reload would end
+// the call, so the link waits for the call to end, as auth recovery does.
+// Same teardown delay as the queued recovery.
+const CALL_TEARDOWN_DELAY_MS = 5000;
+const deferredDeepLink = new DeferredDeepLink(
+  (url) => openDeepLink(url).catch(() => console.debug('[DEEPLINK] deferred navigation failed')),
+  CALL_TEARDOWN_DELAY_MS
+);
+// Bumped per `openDeepLink` call: after its await, only the newest call may fall back.
+let deepLinkGeneration = 0;
 // A single transient worker UPR must not prompt (#2428); require the worker
 // signals to persist this long into the same call before treating them as a
 // genuine mid-call auth failure.
@@ -697,7 +673,7 @@ exports.onAppReady = async function onAppReady(configGroup, customBackground, sh
     }
   }
 
-  const browserWindowManager = new BrowserWindowManager({
+  browserWindowManager = new BrowserWindowManager({
     config: config,
     iconChooser: iconChooser,
     // Lets the startup clear reach every profile partition (#2866).
@@ -732,7 +708,7 @@ exports.onAppReady = async function onAppReady(configGroup, customBackground, sh
   // Teams renderer to it with a direct MessagePort so a single capture
   // feeds both windows (#2534). One of several listeners on this broadcast
   // channel; see the rationale above.
-  ipcMain.on("screen-sharing-started", () => {
+  ipcMain.on("screen-sharing-started", (event) => {
     if (!window || window.isDestroyed()) return;
     createScreenSharePreviewWindow();
     const previewWindow = screenSharingService.getPreviewWindow();
@@ -742,8 +718,18 @@ exports.onAppReady = async function onAppReady(configGroup, customBackground, sh
     }
     const postPorts = () => {
       try {
+        // The sharing renderer owns the capture and relays the snapshots, so
+        // the port must go to it, not to the root window: a share started in
+        // a multi-account profile view would otherwise leave the preview with
+        // no frame source and paint black (#2979). postPorts can be deferred
+        // to the preview window's did-finish-load, so the sender may be gone.
+        const sender = event.sender;
+        if (!sender || sender.isDestroyed()) {
+          console.debug("[SCREEN_SHARE_DIAG] Sharing renderer gone before port wiring - skipping");
+          return;
+        }
         const { port1, port2 } = new MessageChannelMain();
-        window.webContents.postMessage("screen-share-port", null, [port1]);
+        sender.postMessage("screen-share-port", null, [port1]);
         previewWindow.webContents.postMessage("screen-share-port", null, [port2]);
         console.debug("[SCREEN_SHARE_DIAG] Posted MessagePort to Teams renderer and preview window");
       } catch (error) {
@@ -770,7 +756,7 @@ exports.onAppReady = async function onAppReady(configGroup, customBackground, sh
 
   // Keep the msal.cache.encryption cookie
   // Run before loading Teams so the cookie gets caught right at the start
-  keepMsalEncryptionCookiePersistent(window.webContents.session);
+  keepMsalEncryptionCookiePersistent(window.webContents.session, config);
 
   // Clean expired auth cookies before loading Teams to prevent the
   // "We need you to sign in again" stale banner (#2296)
@@ -793,6 +779,14 @@ exports.onAppReady = async function onAppReady(configGroup, customBackground, sh
     callActive = false;
     resetMidCallAuthState();
     if (recoveryQueuedForCallEnd) {
+      // Recovery clears the session and reloads at the same deadline; a link
+      // opened alongside it would be replaced mid-load, so recovery wins.
+      deferredDeepLink.cancel();
+    } else if (deferredDeepLink.pending) {
+      console.info('[DEEPLINK] Call ended, opening the deferred link');
+      deferredDeepLink.release();
+    }
+    if (recoveryQueuedForCallEnd) {
       recoveryQueuedForCallEnd = false;
       console.info('[AUTH_RECOVERY] Call ended, running queued recovery');
       // Short delay so the call teardown finishes before the reload
@@ -813,12 +807,20 @@ exports.onAppReady = async function onAppReady(configGroup, customBackground, sh
     callActive = false;
     resetMidCallAuthState();
     recoveryQueuedForCallEnd = false;
+    // The window moved on: a link still waiting, or released and not yet
+    // opened, would land on top of wherever this navigation went.
+    deferredDeepLink.cancel();
   });
   window.webContents.on('console-message', (event) => {
     maybeScheduleAuthRecovery(event.message, event.sourceId);
   });
 
-  login.handleLoginDialogTry(window, config.ssoBasicAuthUser, config.ssoBasicAuthPasswordCommand);
+  login.handleLoginDialogTry(
+    window,
+    config.ssoBasicAuthUser,
+    config.ssoBasicAuthPasswordCommand,
+    config.auth?.basic?.hosts,
+  );
 
   const url = processArgs(process.argv);
   connectionManager.start(url, {
@@ -830,7 +832,7 @@ exports.onAppReady = async function onAppReady(configGroup, customBackground, sh
 };
 
 function onSpellCheckerLanguageChanged(languages) {
-  appConfig.legacyConfigStore.set("spellCheckerLanguages", languages);
+  writeStoredOption(appConfig.legacyConfigStore, "spellCheckerLanguages", languages);
 }
 
 let allowFurtherRequests = true;
@@ -852,11 +854,24 @@ exports.show = function () {
 // "restore" (issue #2647).
 exports.restoreWindow = restoreWindow;
 
+// The tray is created inside Menus during onAppReady; Phase 2's unread
+// aggregator attaches to it afterwards. Null when trayIconEnabled is off.
+exports.getTray = function () {
+  return menus?.tray ?? null;
+};
+
 exports.getWindow = function () {
   return window;
 };
 
+exports.performIncomingCallAction = function (action) {
+  return browserWindowManager?.performIncomingCallAction(action) === true;
+};
+
 exports.bindDisplayMediaHandler = bindDisplayMediaHandler;
+exports.bindWindowOpenHandler = bindWindowOpenHandler;
+exports.injectScreenSharingLogic = injectScreenSharingLogic;
+exports.setTitleOverride = setTitleOverride;
 
 exports.setQuickChatManager = function (quickChatManager) {
   if (menus) {
@@ -866,7 +881,7 @@ exports.setQuickChatManager = function (quickChatManager) {
 
 exports.onAppSecondInstance = function onAppSecondInstance(event, args) {
   console.debug("second-instance started");
-  if (window) {
+  if (window && !window.isDestroyed()) {
     event.preventDefault();
     const url = processArgs(args);
     if (url && allowFurtherRequests) {
@@ -874,12 +889,62 @@ exports.onAppSecondInstance = function onAppSecondInstance(event, args) {
       setTimeout(() => {
         allowFurtherRequests = true;
       }, 5000);
-      window.loadURL(url, { userAgent: config.chromeUserAgent });
+      // `loadURL` rejects with ERR_ABORTED whenever Teams redirects the
+      // navigation it started, and the main process exits on
+      // unhandledRejection. The error is dropped rather than logged because it
+      // carries the deep link, and with it the recipient or meeting.
+      openDeepLink(url).catch(() => {
+        console.debug("[DEEPLINK] navigation failed");
+      });
     }
 
     restoreWindow();
   }
 };
+
+/**
+ * Opens a deep link, preferring in-page routing over a full navigation.
+ *
+ * A full `loadURL` discards the running SPA and cold-boots it, which is the
+ * multi-second delay between activating a link and seeing the target. Launcher
+ * links route through the loaded SPA instead, and anything it does not consume
+ * falls back to the full navigation.
+ *
+ * @param {string} url - Deep link URL resolved from the launch argument
+ */
+async function openDeepLink(url) {
+  // The newest link wins, whichever way it ends up opening: one held from
+  // earlier must not open over it, and the full navigation below can outlast
+  // the release delay before `did-navigate` would get to cancel it.
+  deferredDeepLink.cancel();
+  const generation = ++deepLinkGeneration;
+
+  const routed = await deepLinkRouter.navigateInPage(window, url, config.url);
+  if (routed) {
+    console.debug("[DEEPLINK] routed in page");
+    const { focused, afterMs } = await deepLinkRouter.focusCompose(window, url, config.url);
+    const outcome = focused ? `focused after ${afterMs} ms` : "not found";
+    console.debug(`[DEEPLINK] compose box ${outcome}`);
+    return;
+  }
+
+  // A released link is not held off by the second-instance cooldown, so a
+  // newer one can arrive during the wait above; it owns the fallback then.
+  if (generation !== deepLinkGeneration) {
+    console.debug("[DEEPLINK] superseded by a newer link, fallback skipped");
+    return;
+  }
+
+  if (callActive) {
+    // Only the URL is kept, never logged: it carries the recipient or meeting.
+    console.info("[DEEPLINK] in-page routing unavailable during a call, deferring to the call end");
+    deferredDeepLink.defer(url);
+    return;
+  }
+
+  console.debug("[DEEPLINK] in-page routing unavailable, reloading");
+  await window.loadURL(url, { userAgent: config.chromeUserAgent });
+}
 
 function applyAppConfiguration(config, window) {
   applySpellCheckerConfiguration(config.spellCheckerLanguages, window);
@@ -939,6 +1004,10 @@ function onDidFinishLoad() {
     return;
   }
 
+  if (reloadIfSignedOut(window.webContents, config.url, config.chromeUserAgent)) {
+    return;
+  }
+
   window.webContents.executeJavaScript(`
 			openBrowserButton = document.querySelector('[data-tid=joinOnWeb]');
 			openBrowserButton && openBrowserButton.click();
@@ -948,13 +1017,17 @@ function onDidFinishLoad() {
 			tryAgainLink && tryAgainLink.click()
 		`).catch(() => {});
 
-  injectScreenSharingLogic();
+  injectScreenSharingLogic(window.webContents);
 
-  customCSS.onDidFinishLoad(window.webContents, config);
+  customCSS.onDidFinishLoad(window.webContents, config, appConfig.customCSSPath);
   initSystemThemeFollow(config);
 }
 
-function injectScreenSharingLogic() {
+// Runs the screen-sharing script (audio stripping, preview relay, stop-button
+// monitoring) in the given Teams webContents. Called for the root window here
+// and for each multi-account profile view by ProfileViewManager, which
+// otherwise shared with Teams' raw constraints (#2979).
+function injectScreenSharingLogic(webContents) {
   const fs = require("node:fs");
   const scriptPath = path.join(
     __dirname,
@@ -964,7 +1037,12 @@ function injectScreenSharingLogic() {
   );
   try {
     const script = fs.readFileSync(scriptPath, "utf8");
-    window.webContents.executeJavaScript(script).catch((err) => {
+    const resolutionConfig = config?.screenSharing?.resolution ?? {
+      enabled: false,
+      mode: "remove",
+    };
+    const configScript = `globalThis.__tflScreenSharingResolution = ${JSON.stringify(resolutionConfig)};`;
+    webContents.executeJavaScript(`${configScript}\n${script}`).catch((err) => {
       console.error("[SCREEN_SHARE] Failed to execute injected script:", err.message);
     });
   } catch (err) {
@@ -1002,7 +1080,7 @@ function onDidFrameFinishLoad(
   }
 
   const wf = webFrameMain.fromId(frameProcessId, frameRoutingId);
-  customCSS.onDidFrameFinishLoad(wf, config);
+  customCSS.onDidFrameFinishLoad(wf, config, appConfig.customCSSPath);
 }
 
 function restoreWindow() {
@@ -1013,44 +1091,26 @@ function restoreWindow() {
   }
 
   window.focus();
+  // A second instance has no user activation, so window.focus() alone can be
+  // refused as focus stealing; app.focus() raises the first visible window on
+  // X11 (Wayland may only flash the icon, which is the platform's call).
+  app.focus();
 }
 
 /**
- * Processes command line arguments to extract Teams URLs and protocol handlers.
- * Handles both msteams:// protocol links and HTTPS URLs that match the Teams domain pattern.
- * This enables deep linking into Teams conversations, meetings, and channels.
+ * Processes command line arguments to extract Teams URLs and protocol handlers,
+ * and shows the window when one is found. The matching lives in
+ * `resolveLaunchUrl` so it can be tested without Electron.
  *
  * @param {string[]} args - Command line arguments to process
  * @returns {string|null} Processed URL to navigate to, or null if no valid URL found
  */
 function processArgs(args) {
-  // Legacy Teams protocol format: msteams:/l/meetup-join/...
-  const v1msTeams = new RegExp(config.msTeamsProtocols.v1);
-  // Modern Teams protocol format: msteams://teams.microsoft.com/l/...
-  const v2msTeams = new RegExp(config.msTeamsProtocols.v2);
-  console.debug("processArgs:", args);
-  for (const arg of args) {
-    console.debug(
-      `testing RegExp processArgs ${new RegExp(config.meetupJoinRegEx).test(
-        arg
-      )}`
-    );
-    if (new RegExp(config.meetupJoinRegEx).test(arg)) {
-      console.debug("A url argument received with https protocol");
-      window.show();
-      return arg;
-    }
-    if (v1msTeams.test(arg)) {
-      console.debug("A url argument received with msteams v1 protocol");
-      window.show();
-      return config.url + arg.substring(8, arg.length);
-    }
-    if (v2msTeams.test(arg)) {
-      console.debug("A url argument received with msteams v2 protocol");
-      window.show();
-      return arg.replace("msteams", "https");
-    }
+  const url = resolveLaunchUrl(args, config);
+  if (url) {
+    window.show();
   }
+  return url;
 }
 
 // Microsoft telemetry / beacon hosts that are not required for Teams to
@@ -1089,7 +1149,8 @@ function isMicrosoftTelemetryHost(url) {
 }
 
 function onBeforeRequestHandler(details, callback) {
-  if (isMicrosoftTelemetryHost(details.url)) {
+  if (isMicrosoftTelemetryHost(details.url)
+    || (config.platform?.disableUrlPreviews && isUrlPreviewRequest(details.url))) {
     callback({ cancel: true });
     return;
   }
@@ -1139,53 +1200,6 @@ function onBeforeRequestHandler(details, callback) {
   }
 }
 
-// Teams domains whose enforcing CSP we never touch
-const TEAMS_DOMAINS = [
-  'teams.cloud.microsoft',
-  'teams.microsoft.com',
-  'teams.live.com',
-  'statics.teams.cdn.office.net',
-];
-
-/**
- * Checks whether a URL belongs to a Teams domain.
- * Also handles Microsoft Cloud App Security (MCAS) proxy suffix.
- */
-function isTeamsDomain(url) {
-  try {
-    const hostname = stripMcasSuffix(new URL(url).hostname);
-    return TEAMS_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d));
-  } catch {
-    return false;
-  }
-}
-
-// Microsoft Identity Platform login hostnames. When Teams opens a popup to
-// one of these it is requesting interactive re-authentication (e.g. the
-// "sign in again" banner). Kept separate from AUTH_DOMAINS because that
-// list includes broad domains used for cookie scoping; this narrower set
-// is only the endpoints that initiate an OAuth/OIDC interactive flow.
-const AUTH_LOGIN_DOMAINS = [
-  'login.microsoftonline.com',
-  'login.microsoft.com',
-  'login.live.com',
-];
-
-/**
- * Returns true when the URL targets a Microsoft Identity Platform login page.
- * Used to intercept re-auth popups that Teams opens from the "sign in again"
- * banner so they complete inside the Electron app instead of opening an
- * external browser window that Electron cannot observe.
- */
-function isAuthLoginUrl(url) {
-  try {
-    const hostname = stripMcasSuffix(new URL(url).hostname);
-    return AUTH_LOGIN_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d));
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Strips report-only CSP headers for non-Teams domains (#2326).
  *
@@ -1195,17 +1209,12 @@ function isAuthLoginUrl(url) {
  * Report-only headers are safe to strip since they should never block.
  */
 function stripCspForAuthPages(responseHeaders, url) {
-  if (isTeamsDomain(url)) return;
+  if (isTeamsContentUrl(url)) return;
 
   for (const key of Object.keys(responseHeaders)) {
     if (key.toLowerCase() === 'content-security-policy-report-only') {
-      let hostname;
-      try {
-        hostname = new URL(url).hostname;
-      } catch {
-        hostname = 'unknown';
-      }
-      console.debug(`[CSP] Stripping report-only header from: ${hostname}`);
+      // The host is not logged: it can name a tenant's identity provider.
+      console.debug('[CSP] Stripping report-only header from a non-Teams page');
       delete responseHeaders[key];
     }
   }
@@ -1234,6 +1243,13 @@ function onBeforeSendHeadersHandler(detail, callback) {
 }
 
 function onNewWindow(details) {
+  // Must precede the about:blank handling below (auth breadcrumb and deny):
+  // the Document PiP replacement opens an about:blank popup that Teams renders
+  // its call controls into.
+  if (isDocumentPictureInPictureRequest(details, config)) {
+    return documentPictureInPictureWindows.windowOpenResponse(details);
+  }
+
   // Breadcrumb for diagnosing which shape of popup the "sign in again"
   // banner opens (about:blank-then-navigate vs a direct login URL) — the two
   // take different paths below and only the direct form can be intercepted
@@ -1281,8 +1297,42 @@ function onNewWindow(details) {
   return secureOpenLink(details);
 }
 
-function onPageTitleUpdated(_event, title) {
+// A custom app.title replaces the trailing "Microsoft Teams" in the window
+// title (or is appended when Teams omits it) so multiple instances can be
+// told apart in taskbars and Alt+Tab (#3035). The default leaves the page
+// title untouched.
+function formatWindowTitle(title) {
+  const defaultTitle = "Microsoft Teams";
+  if (!config.appTitle || config.appTitle === defaultTitle) return title;
+  return title.endsWith(defaultTitle)
+    ? title.slice(0, -defaultTitle.length) + config.appTitle
+    : `${title} - ${config.appTitle}`;
+}
+
+function onPageTitleUpdated(event, title) {
   window.webContents.send("page-title", title);
+  // While another profile's view is shown its title owns the window, so
+  // Profile 0's background updates must not replace it (#3068).
+  if (titleOverride !== null) {
+    event.preventDefault();
+    return;
+  }
+  // The default app.title leaves Electron mirroring document.title.
+  const windowTitle = formatWindowTitle(title);
+  if (windowTitle !== title) {
+    event.preventDefault();
+    window.setTitle(windowTitle);
+  }
+}
+
+// Multi-account: ProfileViewManager passes the active profile view's page
+// title, or null when Profile 0 (the root webContents) is shown again. A
+// null while Profile 0 already owns the title leaves it alone.
+function setTitleOverride(title) {
+  if (title === null && titleOverride === null) return;
+  titleOverride = title;
+  if (!window || window.isDestroyed()) return;
+  window.setTitle(formatWindowTitle(title ?? window.webContents.getTitle()));
 }
 
 function onNavigationChanged() {
@@ -1331,6 +1381,13 @@ function addEventHandlers() {
 
   window.on("page-title-updated", onPageTitleUpdated);
   window.webContents.setWindowOpenHandler(onNewWindow);
+  // Keep the unsandboxed PiP window on about:blank (documentPictureInPicture.js).
+  window.webContents.on("did-create-window", (child, details) => {
+    if (isDocumentPictureInPictureRequest(details, config)) {
+      lockDocumentPictureInPictureWindow(child.webContents);
+    }
+  });
+  documentPictureInPictureWindows.watchOpener(window.webContents, config);
   window.webContents.session.webRequest.onBeforeRequest(
     { urls: ["https://*/*"] },
     onBeforeRequestHandler
@@ -1434,8 +1491,20 @@ function secureOpenLink(details) {
 }
 
 function openInBrowser(details) {
+  // The page chooses this URL, and the OS runs whatever is registered for its
+  // scheme, so only the schemes in helpers/externalUrl.js leave the app.
+  const scheme = schemeOf(details.url) ?? "unparseable";
+  if (!isSafeExternalUrl(details.url)) {
+    console.warn("[LINK] Refused to open a link with an unsupported scheme", { scheme });
+    return;
+  }
   if (config.defaultURLHandler.trim() === "") {
-    shell.openExternal(details.url);
+    // A scheme with no handling app rejects; uncaught, that reaches the
+    // process-wide unhandledRejection handler and exits the app.
+    // Only the scheme is logged: the OS error message can echo the URL.
+    shell.openExternal(details.url).catch(() => {
+      console.error("[LINK] Could not open link externally", { scheme });
+    });
   } else {
     execFile(
       config.defaultURLHandler.trim(),
@@ -1445,9 +1514,11 @@ function openInBrowser(details) {
   }
 }
 
+// execFile puts the whole command line, link included, in error.message, so
+// only the exit code (or a code such as ENOENT) is logged.
 function openInBrowserErrorHandler(error) {
   if (error) {
-    console.error(`openInBrowserErrorHandler ${error.message}`);
+    console.error("[LINK] The configured URL handler failed", { code: error.code ?? "unknown" });
   }
 }
 

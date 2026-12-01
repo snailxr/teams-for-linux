@@ -1,3 +1,5 @@
+"use strict";
+
 /**
  * Polish Input Browser Tool
  *

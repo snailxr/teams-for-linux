@@ -1,5 +1,7 @@
 const { shell } = require("electron");
 const buildProfilesMenu = require("./profilesMenu");
+const buildThemesMenu = require("./themesMenu");
+const themeIcon = require("./themeIcon");
 
 exports = module.exports = (Menus) => ({
   label: "Teams for Linux",
@@ -104,6 +106,8 @@ function getSettingsMenu(Menus) {
   return {
     label: "Settings",
     submenu: [
+      buildThemesMenu(Menus),
+      { type: "separator" },
       {
         label: "Save",
         click: () => Menus.saveSettings(),
@@ -130,6 +134,17 @@ function getSettingsMenu(Menus) {
             }),
           ),
       },
+      // Most config options are restart-only, so the file is the interface.
+      // Its directory differs per packaging format (deb, snap, flatpak,
+      // source), which is not something anyone should have to look up.
+      {
+        label: "Open config file",
+        click: () => Menus.openConfigFile(),
+      },
+      {
+        label: "Open config folder",
+        click: () => Menus.openConfigFolder(),
+      },
     ],
   };
 }
@@ -142,6 +157,16 @@ function getAppIconMenu(Menus) {
       {
         label: "Choose App Icon…",
         click: () => Menus.chooseAppIcon(),
+      },
+      {
+        label: "Also use it for the taskbar and launcher",
+        type: "checkbox",
+        visible: themeIcon.supported(),
+        enabled: hasCustomIcon,
+        checked:
+          hasCustomIcon &&
+          themeIcon.installed({ windowClass: Menus.configGroup.startupConfig.class }),
+        click: () => Menus.toggleThemeIcon(),
       },
       {
         label: "Reset to default",

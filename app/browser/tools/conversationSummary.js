@@ -1,3 +1,5 @@
+"use strict";
+
 /**
  * Conversation Summary & Draft Reply Browser Tool
  *

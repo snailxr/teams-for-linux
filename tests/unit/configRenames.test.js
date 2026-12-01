@@ -4,9 +4,19 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const {
 	RENAMES,
+	CHROMIUM_SWITCH_ALIASES,
+	chromiumSwitchTarget,
+	deprecationSources,
+	withoutChromiumSwitchAliases,
+	readPath,
 	applyRenamedOptions,
+	isOptionSetByUser,
+	readUserSources,
+	readStoredOption,
+	writeStoredOption,
 	toNestedConfigFile,
 } = require('../../app/config/renames');
+const { buildDeprecationWarning } = require('../../app/config/deprecation');
 const options = require('../../app/config/options');
 
 // Reads a dotted path against the options schema, walking `fields` maps.
@@ -57,13 +67,13 @@ describe('applyRenamedOptions - precedence', () => {
 
 	it('leaves the flat value alone when the config file has no nested key', () => {
 		const config = { globalShortcuts: ['Ctrl+1'], shortcuts: { global: [] } };
-		applyRenamedOptions(config, { globalShortcuts: ['Ctrl+1'] }, table);
+		applyRenamedOptions(config, { file: { globalShortcuts: ['Ctrl+1'] } }, table);
 		assert.deepStrictEqual(config.globalShortcuts, ['Ctrl+1']);
 	});
 
 	it('projects the nested value onto the flat key when the user supplied it', () => {
 		const config = { globalShortcuts: [] };
-		applyRenamedOptions(config, { shortcuts: { global: ['Ctrl+2'] } }, table);
+		applyRenamedOptions(config, { file: { shortcuts: { global: ['Ctrl+2'] } } }, table);
 		assert.deepStrictEqual(config.globalShortcuts, ['Ctrl+2']);
 	});
 
@@ -71,7 +81,7 @@ describe('applyRenamedOptions - precedence', () => {
 		const config = { globalShortcuts: ['old'] };
 		applyRenamedOptions(
 			config,
-			{ globalShortcuts: ['old'], shortcuts: { global: ['new'] } },
+			{ file: { globalShortcuts: ['old'], shortcuts: { global: ['new'] } } },
 			table
 		);
 		assert.deepStrictEqual(config.globalShortcuts, ['new']);
@@ -79,18 +89,17 @@ describe('applyRenamedOptions - precedence', () => {
 
 	it('keeps the flat value for a sibling leaf the user did not set', () => {
 		const config = { globalShortcuts: ['Ctrl+1'], clearStorageData: true };
-		applyRenamedOptions(config, { shortcuts: { global: ['Ctrl+2'] } }, table);
+		applyRenamedOptions(config, { file: { shortcuts: { global: ['Ctrl+2'] } } }, table);
 		assert.deepStrictEqual(config.globalShortcuts, ['Ctrl+2']);
 		assert.strictEqual(config.clearStorageData, true);
 	});
 
-	// Presence must come from the config file, not from the resolved config.
-	// Reading the resolved config would only work while yargs replaces object
-	// options wholesale; once defaults deep merge (gate A in #2842) every unset
-	// leaf would resolve to its default and overwrite what the user set.
+	// Presence must come from the raw sources, not from the resolved config.
+	// Since defaults deep merge (gate A in #2842) every unset leaf resolves to
+	// its default there and would overwrite what the user set.
 	it('ignores a nested default present only in the resolved config', () => {
 		const config = { globalShortcuts: ['Ctrl+1'], shortcuts: { global: [] } };
-		applyRenamedOptions(config, { globalShortcuts: ['Ctrl+1'] }, table);
+		applyRenamedOptions(config, { file: { globalShortcuts: ['Ctrl+1'] } }, table);
 		assert.deepStrictEqual(config.globalShortcuts, ['Ctrl+1']);
 	});
 
@@ -99,7 +108,7 @@ describe('applyRenamedOptions - precedence', () => {
 			{ flat: 'disableNotifications', nested: 'notifications.enabled', inverted: true },
 		];
 		const config = { disableNotifications: false };
-		applyRenamedOptions(config, { notifications: { enabled: false } }, inverted);
+		applyRenamedOptions(config, { file: { notifications: { enabled: false } } }, inverted);
 		assert.strictEqual(config.disableNotifications, true);
 	});
 
@@ -109,14 +118,14 @@ describe('applyRenamedOptions - precedence', () => {
 	it('wraps a scalar into an array for array-typed renames', () => {
 		const arrayTable = [{ flat: 'globalShortcuts', nested: 'shortcuts.global', type: 'array' }];
 		const config = { globalShortcuts: [] };
-		applyRenamedOptions(config, { shortcuts: { global: 'Control+Shift+M' } }, arrayTable);
+		applyRenamedOptions(config, { file: { shortcuts: { global: 'Control+Shift+M' } } }, arrayTable);
 		assert.deepStrictEqual(config.globalShortcuts, ['Control+Shift+M']);
 	});
 
 	it('leaves an array untouched for array-typed renames', () => {
 		const arrayTable = [{ flat: 'globalShortcuts', nested: 'shortcuts.global', type: 'array' }];
 		const config = { globalShortcuts: [] };
-		applyRenamedOptions(config, { shortcuts: { global: ['A', 'B'] } }, arrayTable);
+		applyRenamedOptions(config, { file: { shortcuts: { global: ['A', 'B'] } } }, arrayTable);
 		assert.deepStrictEqual(config.globalShortcuts, ['A', 'B']);
 	});
 
@@ -130,15 +139,132 @@ describe('applyRenamedOptions - precedence', () => {
 
 	it('projects falsy nested values rather than skipping them', () => {
 		const config = { clearStorageData: true };
-		applyRenamedOptions(config, { storage: { clearData: false } }, table);
+		applyRenamedOptions(config, { file: { storage: { clearData: false } } }, table);
 		assert.strictEqual(config.clearStorageData, false);
 	});
 
 	it('tolerates a missing config file and a bad config', () => {
 		const config = { globalShortcuts: ['Ctrl+1'] };
 		applyRenamedOptions(config, undefined, table);
+		applyRenamedOptions(config, { file: undefined }, table);
 		assert.deepStrictEqual(config.globalShortcuts, ['Ctrl+1']);
 		assert.doesNotThrow(() => applyRenamedOptions(null, {}, table));
+	});
+});
+
+// Between sources the yargs order holds (command line over environment over
+// config file); within one source the nested name beats the flat one. The flat
+// value on `config` is what yargs resolved, so "flat wins" means "left alone".
+describe('applyRenamedOptions - precedence across sources', () => {
+	const table = [{ flat: 'partition', nested: 'app.partition' }];
+	const project = (sources) => {
+		const config = { partition: 'yargs-flat' };
+		applyRenamedOptions(config, sources, table);
+		return config.partition;
+	};
+
+	it('projects a nested name given only on the command line', () => {
+		assert.strictEqual(project({ cli: { app: { partition: 'cli' } } }), 'cli');
+	});
+
+	it('projects a nested name given only in the environment', () => {
+		assert.strictEqual(project({ env: { app: { partition: 'env' } } }), 'env');
+	});
+
+	it('lets a command-line flat name beat a nested name in the config file', () => {
+		const sources = { cli: { partition: 'cli' }, file: { app: { partition: 'file' } } };
+		assert.strictEqual(project(sources), 'yargs-flat');
+	});
+
+	it('lets an environment flat name beat a nested name in the config file', () => {
+		const sources = { env: { partition: 'env' }, file: { app: { partition: 'file' } } };
+		assert.strictEqual(project(sources), 'yargs-flat');
+	});
+
+	it('lets a command-line flat name beat a nested name in the environment', () => {
+		const sources = { cli: { partition: 'cli' }, env: { app: { partition: 'env' } } };
+		assert.strictEqual(project(sources), 'yargs-flat');
+	});
+
+	it('lets a command-line nested name beat a flat name in the config file', () => {
+		const sources = { cli: { app: { partition: 'cli' } }, file: { partition: 'file' } };
+		assert.strictEqual(project(sources), 'cli');
+	});
+
+	it('lets a command-line nested name beat an environment nested name', () => {
+		const sources = { cli: { app: { partition: 'cli' } }, env: { app: { partition: 'env' } } };
+		assert.strictEqual(project(sources), 'cli');
+	});
+
+	it('lets the nested name win when both are on the command line', () => {
+		const sources = { cli: { partition: 'flat', app: { partition: 'nested' } } };
+		assert.strictEqual(project(sources), 'nested');
+	});
+});
+
+// readUserSources runs real yargs passes, so these pin the spellings and the
+// coercion against yargs itself rather than against a copy of its rules.
+describe('readUserSources', () => {
+	function withEnv(vars, fn) {
+		const saved = {};
+		for (const key of Object.keys(vars)) {
+			saved[key] = process.env[key];
+			process.env[key] = vars[key];
+		}
+		try {
+			return fn();
+		} finally {
+			for (const key of Object.keys(vars)) {
+				if (saved[key] === undefined) delete process.env[key];
+				else process.env[key] = saved[key];
+			}
+		}
+	}
+
+	it('reads nested names from the command line, typed like the flat option', () => {
+		const { cli } = readUserSources({}, [
+			'--app.partition=cli',
+			'--window.frame=false',
+			'--platform.spellCheckerLanguages=en-GB',
+		]);
+		assert.strictEqual(cli.app.partition, 'cli');
+		assert.strictEqual(cli.window.frame, false);
+		assert.deepStrictEqual(cli.platform.spellCheckerLanguages, ['en-GB']);
+	});
+
+	it('reads nested names from double-underscore environment variables', () => {
+		const { env } = withEnv(
+			{ APP__PARTITION: 'env', WINDOW__FRAME: 'false', PERFORMANCE__DISABLE_GPU: 'true' },
+			() => readUserSources({}, [])
+		);
+		assert.strictEqual(env.app.partition, 'env');
+		assert.strictEqual(env.window.frame, false);
+		assert.strictEqual(env.performance.disableGpu, true);
+	});
+
+	// No defaults are declared, so an untouched option is absent rather than
+	// present at its default; presence is the whole point of these passes.
+	it('leaves options the user did not set absent', () => {
+		const { cli } = readUserSources({}, ['--webDebug']);
+		assert.strictEqual(cli.webDebug, true);
+		assert.strictEqual(cli.frame, undefined);
+		assert.strictEqual(cli.window, undefined);
+	});
+
+	it('does not print or exit on --help or --version', () => {
+		assert.doesNotThrow(() => readUserSources({}, ['--help', '--version']));
+	});
+
+	it('keeps the config file as given and tolerates a missing one', () => {
+		const file = { appTitle: 'T' };
+		assert.strictEqual(readUserSources(file, []).file, file);
+		assert.deepStrictEqual(readUserSources(undefined, undefined).file, {});
+	});
+
+	it('feeds applyRenamedOptions end to end from a command-line nested name', () => {
+		const config = { partition: 'persist:teams-4-linux' };
+		applyRenamedOptions(config, readUserSources({}, ['--app.partition=nopersist']));
+		assert.strictEqual(config.partition, 'nopersist');
 	});
 });
 
@@ -219,7 +345,7 @@ describe('toNestedConfigFile', () => {
 		// rebuild every flat value on its own. Seeding this from `original`
 		// would pass even for a migration that did nothing at all.
 		const resolved = {};
-		applyRenamedOptions(resolved, migrated, table);
+		applyRenamedOptions(resolved, { file: migrated }, table);
 
 		assert.deepStrictEqual(resolved, original);
 	});
@@ -273,5 +399,271 @@ describe('toNestedConfigFile - inverted booleans', () => {
 			toNestedConfigFile({ disableNotifications: 'true' }, table),
 			{ notifications: { enabled: false } },
 		);
+	});
+});
+
+// Every rename must default to the same behaviour under either name, so a
+// config that sets neither resolves alike once modules read the nested leaf.
+// The inverted ones are the trap: `disableNotifications: false` must pair with
+// `notifications.enabled: true`, not a copied `false`.
+describe('config renames - default parity', () => {
+	it('every nested default matches its flat default, negated where inverted', () => {
+		for (const { flat, nested, inverted } of RENAMES) {
+			const [namespace, ...rest] = nested.split('.');
+			const nestedDefault = readPath(options[namespace].default, rest.join('.'));
+			const expected = inverted ? !options[flat].default : options[flat].default;
+			assert.deepStrictEqual(nestedDefault, expected, `${flat} -> ${nested}`);
+		}
+	});
+});
+
+// A stand-in for electron-store, which resolves dotted keys as nested paths.
+function fakeStore(data) {
+	const parentOf = (key) => {
+		const parts = key.split('.');
+		const leaf = parts.pop();
+		let node = data;
+		for (const part of parts) node = node[part] ??= {};
+		return { node, leaf };
+	};
+	return {
+		data,
+		has: (key) => readPath(data, key) !== undefined,
+		get: (key) => readPath(data, key),
+		set: (key, value) => {
+			const { node, leaf } = parentOf(key);
+			node[leaf] = value;
+		},
+		delete: (key) => {
+			const { node, leaf } = parentOf(key);
+			delete node[leaf];
+		},
+	};
+}
+
+// Menu toggles persist to the user's config.json through electron-store, and
+// app/index.js re-applies them after the loader has projected the nested
+// names. Both sides have to agree on which spelling wins.
+describe('readStoredOption and writeStoredOption', () => {
+	it('reads the nested spelling over the flat one, back in flat polarity', () => {
+		const store = fakeStore({ disableNotifications: false, notifications: { enabled: false } });
+		assert.strictEqual(readStoredOption(store, 'disableNotifications'), true);
+	});
+
+	it('falls back to the flat spelling, then to undefined', () => {
+		assert.strictEqual(readStoredOption(fakeStore({ disableBadgeCount: true }), 'disableBadgeCount'), true);
+		assert.strictEqual(readStoredOption(fakeStore({}), 'disableBadgeCount'), undefined);
+	});
+
+	it('writes a toggle under the nested name, negated, and drops the flat key', () => {
+		const store = fakeStore({ disableNotifications: false, notifications: { enabled: true, timeoutType: 'never' } });
+		writeStoredOption(store, 'disableNotifications', true);
+		assert.deepStrictEqual(store.data, { notifications: { enabled: false, timeoutType: 'never' } });
+	});
+
+	it('round-trips a toggle so the next start reads what the menu wrote', () => {
+		for (const [flat, value] of [['disableNotificationSound', true], ['defaultNotificationUrgency', 'critical'], ['appIcon', '/x.png']]) {
+			const store = fakeStore({});
+			writeStoredOption(store, flat, value);
+			assert.strictEqual(readStoredOption(store, flat), value, flat);
+			// The loader reads the same file, so its projection agrees too.
+			const config = {};
+			applyRenamedOptions(config, { file: store.data });
+			assert.strictEqual(config[flat], value, flat);
+		}
+	});
+
+	it('writes an option outside the table under its own name', () => {
+		const store = fakeStore({});
+		writeStoredOption(store, 'notARenamedOption', 1);
+		assert.deepStrictEqual(store.data, { notARenamedOption: 1 });
+	});
+});
+
+describe('isOptionSetByUser', () => {
+	// Through readUserSources, as app/config/index.js calls it, so the argv
+	// spellings below are judged by yargs itself.
+	const isSet = (file, argv, flat) => isOptionSetByUser(readUserSources(file, argv), flat);
+
+	it('sees the flat name in the config file', () => {
+		assert.strictEqual(isSet({ disableGpu: false }, [], 'disableGpu'), true);
+	});
+
+	it('sees the nested name in the config file', () => {
+		assert.strictEqual(
+			isSet({ performance: { disableGpu: false } }, [], 'disableGpu'),
+			true
+		);
+	});
+
+	it('sees the flat name on the command line', () => {
+		assert.strictEqual(isSet({}, ['--disableGpu'], 'disableGpu'), true);
+		assert.strictEqual(isSet({}, ['--disableGpu=false'], 'disableGpu'), true);
+		assert.strictEqual(isSet({}, ['--disableGpu', 'false'], 'disableGpu'), true);
+	});
+
+	// Every spelling below was confirmed against yargs to set `disableGpu`:
+	// camel-case expansion makes --disable-gpu the same option, and boolean
+	// negation adds --no- in front of both forms.
+	it('sees the kebab-case and negated spellings yargs also accepts', () => {
+		for (const arg of [
+			'--no-disableGpu',
+			'--disable-gpu',
+			'--disable-gpu=false',
+			'--no-disable-gpu',
+		]) {
+			assert.strictEqual(isSet({}, [arg], 'disableGpu'), true, arg);
+		}
+	});
+
+	// A prefix match would count this, but yargs treats it as its own unknown
+	// option and leaves disableGpu at the default, so nothing was ever set.
+	it('ignores a longer option that merely starts with the flat name', () => {
+		assert.strictEqual(isSet({}, ['--disableGpuFoo'], 'disableGpu'), false);
+		assert.strictEqual(
+			isSet({}, ['--disableGpuFoo=true'], 'disableGpu'),
+			false
+		);
+	});
+
+	// applyRenamedOptions projects a nested name from the command line, so the
+	// Wayland branch must count it as the user having spoken.
+	it('sees a nested name on the command line, matching the projection', () => {
+		assert.strictEqual(
+			isSet({}, ['--performance.disableGpu=false'], 'disableGpu'),
+			true
+		);
+	});
+
+	it('sees the flat and nested names in the environment', () => {
+		for (const name of ['DISABLE_GPU', 'PERFORMANCE__DISABLE_GPU']) {
+			process.env[name] = 'false';
+			try {
+				assert.strictEqual(isSet({}, [], 'disableGpu'), true, name);
+			} finally {
+				delete process.env[name];
+			}
+		}
+	});
+
+	it('is false when the user said nothing', () => {
+		assert.strictEqual(isSet({}, [], 'disableGpu'), false);
+		assert.strictEqual(
+			isSet({ performance: {} }, ['--webDebug'], 'disableGpu'),
+			false
+		);
+	});
+
+	// A false value still counts as the user having spoken; that is the whole
+	// point for disableGpu, where `false` means "keep the GPU on".
+	it('counts a falsy value as set', () => {
+		assert.strictEqual(
+			isSet({ performance: { disableGpu: false } }, [], 'disableGpu'),
+			true
+		);
+	});
+
+	it('checks only the flat name for an option with no rename', () => {
+		assert.strictEqual(isSet({ mqtt: { enabled: true } }, [], 'mqtt'), true);
+		assert.strictEqual(isSet({}, [], 'mqtt'), false);
+	});
+
+	it('tolerates a missing config file, a missing argv and missing sources', () => {
+		assert.doesNotThrow(() => isSet(undefined, undefined, 'disableGpu'));
+		assert.strictEqual(isSet(undefined, undefined, 'disableGpu'), false);
+		assert.strictEqual(isOptionSetByUser(undefined, 'disableGpu'), false);
+	});
+});
+
+describe('Chromium switch aliases', () => {
+	const NESTED = {
+		disableGpu: 'performance.disableGpu',
+		proxyServer: 'network.proxyServer',
+		authServerWhitelist: 'auth.serverWhitelist',
+	};
+
+	it('maps each switch to an option the schema declares', () => {
+		for (const flat of Object.values(CHROMIUM_SWITCH_ALIASES)) {
+			assert.ok(options[flat], flat);
+		}
+	});
+
+	// Survives the 2.36.0 removal: once a rename exists, the switch drives the
+	// nested name.
+	it('resolves to the nested name through RENAMES where a rename exists', () => {
+		for (const [name, flat] of Object.entries(CHROMIUM_SWITCH_ALIASES)) {
+			const renamed = RENAMES.some((entry) => entry.flat === flat);
+			assert.strictEqual(chromiumSwitchTarget(name), renamed ? NESTED[flat] : flat, name);
+		}
+		assert.strictEqual(chromiumSwitchTarget('disable-gpu'), 'performance.disableGpu');
+		assert.strictEqual(chromiumSwitchTarget('constructor'), undefined);
+	});
+
+	it('strips only whole alias tokens, with their value', () => {
+		assert.deepStrictEqual(
+			withoutChromiumSwitchAliases([
+				'--disable-gpu',
+				'--disable-gpu=false',
+				'--disable-gpu',
+				'true',
+				'--proxy-server',
+				'localhost:3128',
+				'--proxy-server=localhost:3128',
+				'--auth-server-whitelist',
+				'*.example.invalid',
+				'--disable-gpu-compositing',
+				'--disableGpu',
+				'--no-disable-gpu',
+			]),
+			['--disable-gpu-compositing', '--disableGpu', '--no-disable-gpu']
+		);
+	});
+
+	it('leaves a following flag or a non-boolean word alone', () => {
+		assert.deepStrictEqual(withoutChromiumSwitchAliases(['--proxy-server', '--webDebug']), ['--webDebug']);
+		assert.deepStrictEqual(withoutChromiumSwitchAliases(['--disable-gpu', 'extra']), ['extra']);
+	});
+
+	it('stops at the -- terminator', () => {
+		assert.deepStrictEqual(withoutChromiumSwitchAliases(['--', '--disable-gpu']), ['--', '--disable-gpu']);
+		assert.deepStrictEqual(withoutChromiumSwitchAliases(undefined), []);
+	});
+
+	// Declares all three deprecated, since proxyServer and authServerWhitelist
+	// only become so with the last rename batch.
+	const warn = (args, env = {}) => {
+		const deprecated = { disableGpu: 'd', proxyServer: 'p', authServerWhitelist: 'a' };
+		const saved = {};
+		for (const [key, value] of Object.entries(env)) {
+			saved[key] = process.env[key];
+			process.env[key] = value;
+		}
+		try {
+			return buildDeprecationWarning(deprecated, deprecationSources(readUserSources({}, args), args));
+		} finally {
+			for (const key of Object.keys(env)) {
+				if (saved[key] === undefined) delete process.env[key];
+				else process.env[key] = saved[key];
+			}
+		}
+	};
+
+	it('does not report an option given only through its Chromium switch', () => {
+		assert.strictEqual(warn(['--disable-gpu']), null);
+		assert.strictEqual(warn(['--proxy-server', 'localhost:3128']), null);
+		assert.strictEqual(warn(['--auth-server-whitelist=*.example.invalid']), null);
+	});
+
+	it('still reports our own spellings, once each', () => {
+		assert.match(warn(['--proxyServer=localhost:3128']), /^ {2}- proxyServer \(command line\)/m);
+		assert.match(warn([], { PROXY_SERVER: 'localhost:3128' }), /^ {2}- proxyServer \(environment variable\)/m);
+		const both = warn(['--proxy-server=a:1', '--proxyServer=b:2']);
+		assert.strictEqual(both.match(/- proxyServer /g).length, 1);
+	});
+
+	it('keeps the full command line for the projection and the explicit check', () => {
+		const sources = readUserSources({}, ['--disable-gpu']);
+		assert.strictEqual(isOptionSetByUser(sources, 'disableGpu'), true);
+		assert.strictEqual(deprecationSources(sources, ['--disable-gpu']).cli.disableGpu, undefined);
 	});
 });

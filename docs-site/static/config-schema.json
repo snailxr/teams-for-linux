@@ -1,14 +1,46 @@
 {
   "$generatedBy": "scripts/generateConfigDocs.js",
   "source": "app/config/options.js",
-  "optionCount": 75,
+  "optionCount": 86,
   "options": [
+    {
+      "name": "dbusControl",
+      "type": "object",
+      "default": {
+        "enabled": false,
+        "busName": "",
+        "callParticipants": false
+      },
+      "description": "Opt-in Linux user session D-Bus control and observed Teams state. Requires restart.",
+      "applyMode": "restart",
+      "fields": [
+        {
+          "path": "enabled",
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the Linux D-Bus service and its local status monitors."
+        },
+        {
+          "path": "busName",
+          "type": "string",
+          "default": "",
+          "description": "Well-known D-Bus service name for this instance. Empty uses FLATPAK_ID or com.github.IsmaelMartinez.teams_for_linux. Use distinct names for separately launched profiles; invalid names disable the service."
+        },
+        {
+          "path": "callParticipants",
+          "type": "boolean",
+          "default": false,
+          "description": "Also publish the names of remote call participants on the stage and who is speaking (CallParticipantsChanged). Names are visible to every process on your session bus. Reads Teams call markup, which can change without notice (experimental)."
+        }
+      ]
+    },
     {
       "name": "appActiveCheckInterval",
       "type": "number",
       "default": 2,
       "description": "A numeric value in seconds as poll interval to check if the system is active from being idle",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use idleDetection.checkInterval.detectActive instead"
     },
     {
       "name": "screenSharing",
@@ -17,6 +49,10 @@
         "thumbnail": {
           "enabled": true,
           "alwaysOnTop": true
+        },
+        "resolution": {
+          "enabled": false,
+          "mode": "remove"
         },
         "lockInhibitionMethod": "Electron"
       },
@@ -36,6 +72,32 @@
           "description": "Keep the screen sharing thumbnail window always on top."
         },
         {
+          "path": "resolution.enabled",
+          "type": "boolean",
+          "default": false,
+          "description": "Enable screen sharing resolution control. When false, Teams' resolution constraints are left unchanged."
+        },
+        {
+          "path": "resolution.mode",
+          "type": "string",
+          "default": "remove",
+          "description": "Resolution mode: remove disables Teams' screen sharing limits so capture can use its native resolution; override requests the configured width and height as a ceiling.",
+          "choices": [
+            "remove",
+            "override"
+          ]
+        },
+        {
+          "path": "resolution.width",
+          "type": "number",
+          "description": "Target screen sharing width when mode is override; used with height as the maximum requested resolution."
+        },
+        {
+          "path": "resolution.height",
+          "type": "number",
+          "description": "Target screen sharing height when mode is override; used with width as the maximum requested resolution."
+        },
+        {
           "path": "lockInhibitionMethod",
           "type": "string",
           "default": "Electron",
@@ -51,68 +113,106 @@
       "name": "appIcon",
       "type": "string",
       "default": "",
-      "description": "Custom app icon (PNG) for the tray, the window icon on Windows and Linux, and the dock on macOS. Also settable from the App Icon menu",
-      "applyMode": "live"
+      "description": "Custom app icon (PNG) for the tray, the window icon on Windows and Linux, and the dock on macOS. Also settable from the App Icon menu, which on Linux can also copy it into the user icon theme (~/.local/share/icons) so the taskbar and launcher follow; those files outlive the package and are not written under Snap or Flatpak",
+      "applyMode": "live",
+      "deprecated": "use tray.icon instead"
     },
     {
       "name": "appIconType",
       "type": "string",
       "default": "default",
       "description": "Type of tray icon to be used",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use tray.iconType instead"
     },
     {
       "name": "appIdleTimeout",
       "type": "number",
       "default": 300,
       "description": "A numeric value in seconds as duration before app considers the system as idle",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use idleDetection.timeout instead"
     },
     {
       "name": "appIdleTimeoutCheckInterval",
       "type": "number",
       "default": 10,
       "description": "A numeric value in seconds as poll interval to check if the appIdleTimeout is reached",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use idleDetection.checkInterval.detectIdle instead"
     },
     {
       "name": "appTitle",
       "type": "string",
       "default": "Microsoft Teams",
-      "description": "A text to be suffixed with page title",
-      "applyMode": "restart"
+      "description": "Replaces 'Microsoft Teams' in the window title (when changed from the default) and is used as the tray tooltip",
+      "applyMode": "restart",
+      "deprecated": "use app.title instead"
     },
     {
       "name": "alwaysOnTop",
       "type": "boolean",
       "default": true,
       "description": "Keep the pop-out window always on top of other windows.",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use window.alwaysOnTop instead"
     },
     {
       "name": "authServerWhitelist",
       "type": "string",
       "default": "*",
       "description": "Set auth-server-whitelist value",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use auth.serverWhitelist instead"
     },
     {
       "name": "awayOnSystemIdle",
       "type": "boolean",
       "default": false,
       "description": "Sets the user status as away when system goes idle",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use idleDetection.setAwayOnIdle instead"
     },
     {
       "name": "idleDetection",
       "type": "object",
       "default": {
         "forceState": false,
-        "stateFile": "/tmp/teams-for-linux-idle-state-$USER"
+        "stateFile": "/tmp/teams-for-linux-idle-state-$USER",
+        "setAwayOnIdle": false,
+        "timeout": 300,
+        "checkInterval": {
+          "detectIdle": 10,
+          "detectActive": 2
+        }
       },
-      "description": "Idle detection configuration. forceState: enables state file-based idle control (workaround for Wayland/Hyprland). stateFile: path to state file with $USER expansion support.",
+      "description": "Idle detection configuration. forceState: enables state file-based idle control (workaround for Wayland/Hyprland). stateFile: path to state file with $USER expansion support. setAwayOnIdle, timeout and checkInterval replace the deprecated awayOnSystemIdle, appIdleTimeout, appIdleTimeoutCheckInterval and appActiveCheckInterval options.",
       "applyMode": "restart",
       "fields": [
+        {
+          "path": "setAwayOnIdle",
+          "type": "boolean",
+          "default": false,
+          "description": "Sets the user status as away when system goes idle"
+        },
+        {
+          "path": "timeout",
+          "type": "number",
+          "default": 300,
+          "description": "A numeric value in seconds as duration before app considers the system as idle"
+        },
+        {
+          "path": "checkInterval.detectIdle",
+          "type": "number",
+          "default": 10,
+          "description": "Poll interval in seconds while active, watching for the system to go idle (when idleDetection.timeout is reached)"
+        },
+        {
+          "path": "checkInterval.detectActive",
+          "type": "number",
+          "default": 2,
+          "description": "Poll interval in seconds while idle, watching for the system to become active again"
+        },
         {
           "path": "forceState",
           "type": "boolean",
@@ -132,42 +232,48 @@
       "type": "string",
       "default": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/<version> Safari/537.36",
       "description": "Google Chrome User Agent",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use platform.chromeUserAgent instead"
     },
     {
       "name": "customBGServiceBaseUrl",
       "type": "string",
       "default": "http://localhost",
       "description": "Base URL of the server which provides custom background images",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use customBackground.serviceBaseUrl instead"
     },
     {
       "name": "customBGServiceConfigFetchInterval",
       "type": "number",
       "default": 0,
       "description": "A numeric value in seconds as poll interval to download background service config download",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use customBackground.configFetchInterval instead"
     },
     {
       "name": "customCACertsFingerprints",
       "type": "array",
       "default": [],
       "description": "Array of custom CA Certs Fingerprints to allow SSL unrecognized signer or self signed certificate",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use auth.customCACertificateFingerprints instead"
     },
     {
       "name": "customCSSName",
       "type": "string",
       "default": "",
-      "description": "custom CSS name for the packaged available css files. Currently those are: \"compactDark\", \"compactLight\", \"tweaks\", \"condensedDark\" and \"condensedLight\"",
-      "applyMode": "restart"
+      "description": "Packaged CSS theme name (compactDark, compactLight, tweaks, condensedDark, condensedLight), or custom:<id> for a discovered user theme. An empty name uses customCSSLocation when configured.",
+      "applyMode": "restart",
+      "deprecated": "use appearance.cssName instead"
     },
     {
       "name": "customCSSLocation",
       "type": "string",
       "default": "",
       "description": "custom CSS styles file location",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use appearance.cssLocation instead"
     },
     {
       "name": "customStickers",
@@ -250,14 +356,16 @@
       "type": "boolean",
       "default": false,
       "description": "Controls whether timestamps are included when copying messages in chats",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use platform.disableTimestampOnCopy instead"
     },
     {
       "name": "class",
       "type": "string",
       "default": null,
       "description": "A custom value for the WM_CLASS property",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use window.class instead"
     },
     {
       "name": "cacheManagement",
@@ -303,42 +411,48 @@
       "type": "string",
       "default": "",
       "description": "Custom Client Certs for corporate authentication (certificate must be in pkcs12 format)",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use auth.clientCertificate.path instead"
     },
     {
       "name": "clientCertPassword",
       "type": "string",
       "default": "",
       "description": "Custom Client Certs password for corporate authentication (certificate must be in pkcs12 format)",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use auth.clientCertificate.password instead"
     },
     {
       "name": "closeAppOnCross",
       "type": "boolean",
       "default": false,
       "description": "Close the app when clicking the close (X) cross",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use window.closeOnCross instead"
     },
     {
       "name": "defaultNotificationUrgency",
       "type": "string",
       "default": "normal",
       "description": "Default urgency for new notifications (low/normal/critical)",
-      "applyMode": "live"
+      "applyMode": "live",
+      "deprecated": "use notifications.urgency instead"
     },
     {
       "name": "defaultURLHandler",
       "type": "string",
       "default": "",
       "description": "Default application to be used to open the HTTP URLs",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use urlHandling.defaultHandler instead"
     },
     {
       "name": "disableGpu",
       "type": "boolean",
       "default": false,
       "description": "A flag to disable GPU and hardware acceleration (can be useful if the window remains blank)",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use performance.disableGpu instead"
     },
     {
       "name": "download",
@@ -386,28 +500,32 @@
       "type": "boolean",
       "default": false,
       "description": "A flag to disable all notifications",
-      "applyMode": "live"
+      "applyMode": "live",
+      "deprecated": "use notifications.enabled instead"
     },
     {
       "name": "disableNotificationSound",
       "type": "boolean",
       "default": false,
       "description": "Disable chat/meeting start notification sound",
-      "applyMode": "live"
+      "applyMode": "live",
+      "deprecated": "use notifications.sound.enabled instead"
     },
     {
       "name": "disableNotificationSoundIfNotAvailable",
       "type": "boolean",
       "default": false,
       "description": "Disables notification sound unless status is Available (e.g. while in a call, busy, etc.)",
-      "applyMode": "live"
+      "applyMode": "live",
+      "deprecated": "use notifications.sound.onlyWhenAvailable instead"
     },
     {
       "name": "disableNotificationWindowFlash",
       "type": "boolean",
       "default": false,
       "description": "A flag indicates whether to disable window flashing when there is a notification",
-      "applyMode": "live"
+      "applyMode": "live",
+      "deprecated": "use notifications.windowFlash instead"
     },
     {
       "name": "notifications",
@@ -416,9 +534,18 @@
         "timeoutType": "default",
         "electron": {
           "clickAction": "show"
-        }
+        },
+        "enabled": true,
+        "sound": {
+          "enabled": true,
+          "onlyWhenAvailable": false
+        },
+        "windowFlash": true,
+        "badgeCountEnabled": true,
+        "method": "web",
+        "urgency": "normal"
       },
-      "description": "Notification behaviour. timeoutType: how long notifications stay in the system notification center (Linux/Windows only). Choices: `default` (auto-clear per system policy) or `never` (persist until the user dismisses, useful on GNOME and other desktops that auto-remove notifications). Mirrors Electron's Notification timeoutType. May not be honoured by every notification daemon. electron.clickAction: what clicking a notification does when notificationMethod is `electron`. Choices: `show` (reveal the window and let Teams open the conversation the notification came from, the default), `restore` (also un-minimise and focus, which helps on GNOME where a plain show does not raise the window) or `none` (do nothing, and do not open the conversation either).",
+      "description": "Notification behaviour. timeoutType: how long notifications stay in the system notification center (Linux/Windows only). Choices: `default` (auto-clear per system policy) or `never` (persist until the user dismisses, useful on GNOME and other desktops that auto-remove notifications). Mirrors Electron's Notification timeoutType. May not be honoured by every notification daemon. electron.clickAction: what clicking a notification does when notificationMethod is `electron`. Choices: `show` (reveal the window and let Teams open the conversation the notification came from, the default), `restore` (also un-minimise and focus, which helps on GNOME where a plain show does not raise the window) or `none` (do nothing, and do not open the conversation either). enabled, sound, windowFlash, badgeCountEnabled, method and urgency replace the deprecated disableNotifications, disableNotificationSound, disableNotificationSoundIfNotAvailable, disableNotificationWindowFlash, disableBadgeCount, notificationMethod and defaultNotificationUrgency options; the disable* booleans other than disableNotificationSoundIfNotAvailable are inverted, so `disableNotifications: true` becomes `enabled: false`.",
       "applyMode": "restart",
       "fields": [
         {
@@ -441,6 +568,58 @@
             "restore",
             "none"
           ]
+        },
+        {
+          "path": "enabled",
+          "type": "boolean",
+          "default": true,
+          "description": "Show notifications; set false to disable all notifications"
+        },
+        {
+          "path": "sound.enabled",
+          "type": "boolean",
+          "default": true,
+          "description": "Play the chat/meeting start notification sound"
+        },
+        {
+          "path": "sound.onlyWhenAvailable",
+          "type": "boolean",
+          "default": false,
+          "description": "Play the notification sound only while status is Available (not while in a call, busy, etc.)"
+        },
+        {
+          "path": "windowFlash",
+          "type": "boolean",
+          "default": true,
+          "description": "Flash the window when there is a notification"
+        },
+        {
+          "path": "badgeCountEnabled",
+          "type": "boolean",
+          "default": true,
+          "description": "Show the badge counter on the taskbar/dock icon"
+        },
+        {
+          "path": "method",
+          "type": "string",
+          "default": "web",
+          "description": "Notification method to be used by the application (web/electron/custom)",
+          "choices": [
+            "web",
+            "electron",
+            "custom"
+          ]
+        },
+        {
+          "path": "urgency",
+          "type": "string",
+          "default": "normal",
+          "description": "Default urgency for new notifications (low/normal/critical)",
+          "choices": [
+            "low",
+            "normal",
+            "critical"
+          ]
         }
       ]
     },
@@ -449,13 +628,14 @@
       "type": "boolean",
       "default": false,
       "description": "A flag indicates whether to disable the badge counter on the taskbar/dock icon",
-      "applyMode": "live"
+      "applyMode": "live",
+      "deprecated": "use notifications.badgeCountEnabled instead"
     },
     {
       "name": "disableGlobalShortcuts",
       "type": "array",
       "default": [],
-      "description": "Array of global shortcuts to disable while the app is in focus. See https://www.electronjs.org/docs/latest/api/accelerator for available accelerators to use",
+      "description": "Array of global shortcuts to disable while the app is in focus. See https://www.electronjs.org/docs/latest/tutorial/keyboard-shortcuts#accelerators for available accelerators to use",
       "applyMode": "restart",
       "deprecated": "use shortcuts.disableWhileFocused instead"
     },
@@ -472,56 +652,64 @@
       "type": "array",
       "default": [],
       "description": "Electron CLI flags",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use performance.electronCLIFlags instead"
     },
     {
       "name": "emulateWinChromiumPlatform",
       "type": "boolean",
       "default": false,
       "description": "Use windows platform information in chromium. This is helpful if MFA app does not support Linux.",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use platform.emulateWindowsChromium instead"
     },
     {
       "name": "enableIncomingCallToast",
       "type": "boolean",
       "default": false,
       "description": "Enable incoming call toast",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use incomingCalls.toast instead"
     },
     {
       "name": "followSystemTheme",
       "type": "boolean",
       "default": false,
       "description": "Follow the operating-system dark/light theme preference. Default is false; set true to drive Teams's theme from the OS preference.",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use appearance.followSystemTheme instead"
     },
     {
       "name": "frame",
       "type": "boolean",
       "default": true,
       "description": "Specify false to create a Frameless Window. Default is true",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use window.frame instead"
     },
     {
       "name": "incomingCallCommand",
       "type": "string",
       "default": null,
       "description": "Command to execute on an incoming call. (caution: \"~\" in path is not supported)",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use incomingCalls.command instead"
     },
     {
       "name": "incomingCallCommandArgs",
       "type": "array",
       "default": [],
       "description": "Arguments for the incoming call command.",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use incomingCalls.commandArgs instead"
     },
     {
       "name": "isCustomBackgroundEnabled",
       "type": "boolean",
       "default": false,
       "description": "A flag indicates whether to enable custom background or not",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use customBackground.enabled instead"
     },
     {
       "name": "logConfig",
@@ -558,41 +746,56 @@
       "type": "string",
       "default": "^https://teams\\.(?:microsoft\\.com|live\\.com|cloud\\.microsoft)/(v2/\\?meetingjoin=|meet/|l/(?:app|call|channel|chat|entity|file|meet(?:ing|up-join)|message|task|team)/)",
       "description": "Regex for Teams meetup-join and related links",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use urlHandling.meetupJoinRegEx instead"
     },
     {
       "name": "menubar",
       "type": "string",
       "default": "auto",
       "description": "A value controls the menu bar behaviour",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use window.menubar instead"
     },
     {
       "name": "minimized",
       "type": "boolean",
       "default": false,
       "description": "Start the application minimized",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use window.minimized instead"
     },
     {
       "name": "minimizeOnClose",
       "type": "boolean",
       "default": false,
       "description": "Minimize the window when clicking the close (X) cross instead of hiding it to the tray (ignored when closeAppOnCross is true)",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use window.minimizeOnClose instead"
     },
     {
       "name": "notificationMethod",
       "type": "string",
       "default": "web",
       "description": "Notification method to be used by the application (web/electron/custom)",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use notifications.method instead"
     },
     {
       "name": "customNotification",
       "type": "object",
       "default": {
-        "toastDuration": 5000
+        "toastDuration": 5000,
+        "width": 360,
+        "height": 110,
+        "position": "bottomRight",
+        "margin": 0,
+        "backgroundColor": "#2D2D2D",
+        "hoverBackgroundColor": "#3A3A3A",
+        "titleColor": "#FFFFFF",
+        "textColor": "#D1D1D1",
+        "titleFontSize": 14,
+        "bodyFontSize": 13
       },
       "description": "Custom in-app notification system configuration",
       "applyMode": "restart",
@@ -602,6 +805,72 @@
           "type": "number",
           "default": 5000,
           "description": "Time in milliseconds before a custom toast notification auto-dismisses."
+        },
+        {
+          "path": "width",
+          "type": "number",
+          "default": 360,
+          "description": "Toast width in pixels (200 to 1000)."
+        },
+        {
+          "path": "height",
+          "type": "number",
+          "default": 110,
+          "description": "Toast height in pixels (80 to 600). A taller toast shows more lines of the message."
+        },
+        {
+          "path": "position",
+          "type": "string",
+          "default": "bottomRight",
+          "description": "Screen corner the toast appears in.",
+          "choices": [
+            "bottomRight",
+            "topRight",
+            "bottomLeft",
+            "topLeft"
+          ]
+        },
+        {
+          "path": "margin",
+          "type": "number",
+          "default": 0,
+          "description": "Gap in pixels between the toast and the screen edges (0 to 500). Raise it if the toast covers a panel or dock."
+        },
+        {
+          "path": "backgroundColor",
+          "type": "string",
+          "default": "#2D2D2D",
+          "description": "Toast background, any CSS colour (e.g. \"#5B5FC7\")."
+        },
+        {
+          "path": "hoverBackgroundColor",
+          "type": "string",
+          "default": "#3A3A3A",
+          "description": "Toast background while the pointer is over it, any CSS colour."
+        },
+        {
+          "path": "titleColor",
+          "type": "string",
+          "default": "#FFFFFF",
+          "description": "Title text colour, any CSS colour."
+        },
+        {
+          "path": "textColor",
+          "type": "string",
+          "default": "#D1D1D1",
+          "description": "Message text colour, any CSS colour."
+        },
+        {
+          "path": "titleFontSize",
+          "type": "number",
+          "default": 14,
+          "description": "Title font size in pixels (8 to 40)."
+        },
+        {
+          "path": "bodyFontSize",
+          "type": "number",
+          "default": 13,
+          "description": "Message font size in pixels (8 to 40)."
         }
       ]
     },
@@ -610,30 +879,34 @@
       "type": "boolean",
       "default": true,
       "description": "Open meetupJoinRegEx URLs in the app instead of the default browser",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use urlHandling.openMeetupJoinInApp instead"
     },
     {
       "name": "partition",
       "type": "string",
       "default": "persist:teams-4-linux",
       "description": "BrowserWindow webpreferences partition",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use app.partition instead"
     },
     {
       "name": "proxyServer",
       "type": "string",
       "default": null,
       "description": "Proxy Server with format address:port",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use network.proxyServer instead"
     },
     {
       "name": "network",
       "type": "object",
       "default": {
         "webRTCIPHandlingPolicy": null,
-        "disableQuic": true
+        "disableQuic": true,
+        "proxyServer": null
       },
-      "description": "Network configuration. webRTCIPHandlingPolicy: WebRTC IP handling policy to control which network interfaces are used for ICE candidates. Use 'default_public_interface_only' to prevent WebRTC from advertising interfaces that have no internet route (e.g. a secondary ethernet adapter), which can cause calls to drop to OnHold due to asymmetric STUN routing. Valid values: 'default', 'default_public_and_private_interfaces', 'default_public_interface_only', 'disable_non_proxied_udp'. Disabled by default (opt-in). disableQuic: Append Chromium's --disable-quic switch at startup. Defaults to true to work around issue #2518 (concurrent SharePoint downloads abort with ERR_QUIC_PROTOCOL_ERROR on the shared QUIC session). Set to false to re-enable QUIC if a future Chromium release fixes the underlying transport bug.",
+      "description": "Network configuration. webRTCIPHandlingPolicy: WebRTC IP handling policy to control which network interfaces are used for ICE candidates. Use 'default_public_interface_only' to prevent WebRTC from advertising interfaces that have no internet route (e.g. a secondary ethernet adapter), which can cause calls to drop to OnHold due to asymmetric STUN routing. Valid values: 'default', 'default_public_and_private_interfaces', 'default_public_interface_only', 'disable_non_proxied_udp'. Disabled by default (opt-in). disableQuic: Append Chromium's --disable-quic switch at startup. Defaults to true to work around issue #2518 (concurrent SharePoint downloads abort with ERR_QUIC_PROTOCOL_ERROR on the shared QUIC session). Set to false to re-enable QUIC if a future Chromium release fixes the underlying transport bug. proxyServer: proxy server with format address:port, replacing the deprecated proxyServer option.",
       "applyMode": "restart",
       "fields": [
         {
@@ -653,6 +926,12 @@
           "type": "boolean",
           "default": true,
           "description": "Append Chromium's --disable-quic switch at startup to work around QUIC protocol errors (issue #2518)."
+        },
+        {
+          "path": "proxyServer",
+          "type": "string",
+          "default": null,
+          "description": "Proxy Server with format address:port"
         }
       ]
     },
@@ -661,28 +940,32 @@
       "type": "array",
       "default": [],
       "description": "Array of languages to use with Electron's spell checker (experimental)",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use platform.spellCheckerLanguages instead"
     },
     {
       "name": "ssoBasicAuthUser",
       "type": "string",
       "default": "",
       "description": "User to use for SSO basic auth.",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use auth.basic.user instead"
     },
     {
       "name": "ssoBasicAuthPasswordCommand",
       "type": "string",
       "default": "",
       "description": "Command to execute to retrieve password for SSO basic auth.",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use auth.basic.passwordCommand instead"
     },
     {
       "name": "trayIconEnabled",
       "type": "boolean",
       "default": true,
       "description": "Enable tray icon",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use tray.enabled instead"
     },
     {
       "name": "msTeamsProtocols",
@@ -713,28 +996,32 @@
       "type": "string",
       "default": "https://teams.cloud.microsoft",
       "description": "Microsoft Teams URL",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use app.url instead"
     },
     {
       "name": "useMutationTitleLogic",
       "type": "boolean",
       "default": true,
       "description": "Use MutationObserver to update counter from title",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use tray.useMutationTitleLogic instead"
     },
     {
       "name": "watchConfigFile",
       "type": "boolean",
       "default": false,
       "description": "Watch for changes in the config file and reload the app",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use development.watchConfigFile instead"
     },
     {
       "name": "webDebug",
       "type": "boolean",
       "default": false,
       "description": "Enable debug at start",
-      "applyMode": "restart"
+      "applyMode": "restart",
+      "deprecated": "use development.webDebug instead"
     },
     {
       "name": "media",
@@ -762,9 +1049,10 @@
         },
         "showStatusOnDockIcon": false,
         "macPerformanceMode": true,
-        "preventDeviceSwitching": false
+        "preventDeviceSwitching": false,
+        "documentPictureInPicture": true
       },
-      "description": "Media settings for microphone, camera, and video. showStatusOnDockIcon: overlay the user presence status on the Dock icon on macOS. macPerformanceMode: on macOS, force-enable native hardware/rendering optimizations (Metal ANGLE, GPU rasterization, hardware WebRTC codecs) at startup; defaults to true, set false to opt out without disabling the GPU entirely. preventDeviceSwitching: prevent automatic audio/video device switching by blocking device change notifications.",
+      "description": "Media settings for microphone, camera, and video. showStatusOnDockIcon: overlay the user presence status on the app icon (the Dock on macOS, the tray icon elsewhere). macPerformanceMode: on macOS, force-enable native hardware/rendering optimizations (Metal ANGLE, GPU rasterization, hardware WebRTC codecs) at startup; defaults to true, set false to opt out without disabling the GPU entirely. preventDeviceSwitching: prevent automatic audio/video device switching by blocking device change notifications. documentPictureInPicture: replace Electron's non-functional Document Picture-in-Picture API so Teams can show its floating call controls (Call Monitor) in a small always-on-top window; defaults to true, set false to fall back to Electron's native (broken) API.",
       "applyMode": "restart",
       "fields": [
         {
@@ -858,7 +1146,7 @@
           "path": "showStatusOnDockIcon",
           "type": "boolean",
           "default": false,
-          "description": "Overlay the user presence status on the Dock icon on macOS."
+          "description": "Overlay the user presence status on the app icon: the Dock on macOS, the tray icon on the platforms that have no Dock. While the dot is drawn the unread badge moves to the other corner."
         },
         {
           "path": "macPerformanceMode",
@@ -894,6 +1182,9 @@
           "microphone": "microphone",
           "microphoneControl": "microphone/control",
           "screenSharing": "screen-sharing"
+        },
+        "incomingCallCaller": {
+          "enabled": false
         },
         "meetingStartDetection": {
           "enabled": false,
@@ -980,6 +1271,12 @@
           "description": "Device name shown in Home Assistant."
         },
         {
+          "path": "incomingCallCaller.enabled",
+          "type": "boolean",
+          "default": false,
+          "description": "Publish the ringing call's caller (name, number, call queue) as JSON to the incoming-call/caller topic. Off by default because it sends callers' personal details to the broker."
+        },
+        {
           "path": "meetingStartDetection.enabled",
           "type": "boolean",
           "default": false,
@@ -1061,7 +1358,10 @@
         },
         "webauthn": {
           "enabled": false,
-          "debug": false
+          "debug": false,
+          "extraOrigins": [],
+          "backend": "fido2",
+          "browserPath": ""
         },
         "reauthRecovery": {
           "enabled": false
@@ -1069,8 +1369,17 @@
         "clientCertificate": {
           "pinDialog": {
             "enabled": false
-          }
+          },
+          "path": "",
+          "password": ""
         },
+        "serverWhitelist": "*",
+        "basic": {
+          "user": "",
+          "passwordCommand": "",
+          "hosts": []
+        },
+        "customCACertificateFingerprints": [],
         "webLogin": {
           "user": "",
           "passwordCommand": "",
@@ -1083,7 +1392,7 @@
           "days": 400
         }
       },
-      "description": "Authentication configuration. auth.webauthn.enabled turns on hardware security key support on Linux (requires fido2-tools). auth.webauthn.debug enables verbose diagnostic logs, intended for beta testers only. auth.reauthRecovery.enabled opts into the in-app re-authentication recovery feature and is off by default; while off, renderer auth-failure signals are ignored and Teams' own stale 'sign in again' banner is left untouched (you re-authenticate by relaunching, as before this feature existed). When on, a reliable MSAL InteractionRequired signal automatically clears stale auth state and reloads to force a fresh interactive login, and clicking the stale 'sign in again' banner is intercepted to recover in-app instead of opening the login popup externally. Uncaught Teams worker 'UPR' errors are noisy and fire on healthy sessions, so they never trigger an automatic reload on their own; they only help recognise a genuinely broken session for the banner interception. Interception only happens when the session has emitted a trusted auth-failure signal within the last hour, so login popups from healthy flows (initial sign-in, consent and step-up prompts, adding an account) are never diverted. During an active call, recovery is never run silently (it would end the call): the user is asked whether to sign in now, after the call, or not at all. auth.clientCertificate.pinDialog.enabled (Linux only) shows a PIN dialog for smartcard / PKCS#11 client certificates and is off by default. auth.webLogin.* pre-fills the Microsoft/federated web sign-in page so you don't retype credentials each launch: auth.webLogin.user pre-fills the email/account field, auth.webLogin.passwordCommand runs a shell command (e.g. 'pass show teams') and pre-fills its first stdout line into the password field (the app stores no secret), auth.webLogin.autoSubmit clicks through the steps, auth.webLogin.verifyMethod clicks the matching option on the MFA 'Verify your identity' page (e.g. 'Text'), and auth.webLogin.extraHosts adds login hosts beyond the Microsoft defaults. All off/empty by default. Distinct from ssoBasicAuth*, which drive the native HTTP Basic/NTLM dialog, not the web form.",
+      "description": "Authentication configuration. auth.webauthn.enabled turns on hardware security key support on Linux (requires fido2-tools). auth.webauthn.debug enables verbose diagnostic logs, intended for beta testers only. auth.webauthn.extraOrigins adds exact https sign-in origins allowed to use hardware keys, for federated tenants whose FIDO2 prompt is served off the Microsoft login hosts. auth.webauthn.backend 'browser' (experimental) hands sign-in requests to a real Chrome, Edge, Chromium, Brave or Vivaldi instead of fido2-tools, which reaches a passkey on a phone (QR code); auth.webauthn.browserPath picks the browser. auth.reauthRecovery.enabled opts into the in-app re-authentication recovery feature and is off by default; while off, renderer auth-failure signals are ignored and Teams' own stale 'sign in again' banner is left untouched (you re-authenticate by relaunching, as before this feature existed). When on, a reliable MSAL InteractionRequired signal automatically clears stale auth state and reloads to force a fresh interactive login, and clicking the stale 'sign in again' banner is intercepted to recover in-app instead of opening the login popup externally. Uncaught Teams worker 'UPR' errors are noisy and fire on healthy sessions, so they never trigger an automatic reload on their own; they only help recognise a genuinely broken session for the banner interception. Interception only happens when the session has emitted a trusted auth-failure signal within the last hour, so login popups from healthy flows (initial sign-in, consent and step-up prompts, adding an account) are never diverted. During an active call, recovery is never run silently (it would end the call): the user is asked whether to sign in now, after the call, or not at all. auth.clientCertificate.pinDialog.enabled (Linux only) shows a PIN dialog for smartcard / PKCS#11 client certificates and is off by default. auth.webLogin.* pre-fills the Microsoft/federated web sign-in page so you don't retype credentials each launch: auth.webLogin.user pre-fills the email/account field, auth.webLogin.passwordCommand runs a shell command (e.g. 'pass show teams') and pre-fills its first stdout line into the password field (the app stores no secret), auth.webLogin.autoSubmit clicks through the steps, auth.webLogin.verifyMethod clicks the matching option on the MFA 'Verify your identity' page (e.g. 'Text'), and auth.webLogin.extraHosts adds login hosts beyond the Microsoft defaults. All off/empty by default. Distinct from auth.basic.*, which drive the native HTTP Basic/NTLM dialog, not the web form. auth.serverWhitelist, auth.basic.user, auth.basic.passwordCommand, auth.clientCertificate.path, auth.clientCertificate.password and auth.customCACertificateFingerprints replace the deprecated authServerWhitelist, ssoBasicAuthUser, ssoBasicAuthPasswordCommand, clientCertPath, clientCertPassword and customCACertsFingerprints options.",
       "applyMode": "restart",
       "fields": [
         {
@@ -1111,6 +1420,28 @@
           "description": "Enable verbose WebAuthn diagnostic logging, intended for beta testers troubleshooting key registration."
         },
         {
+          "path": "webauthn.backend",
+          "type": "string",
+          "default": "fido2",
+          "description": "Which backend answers security key and passkey requests on Linux: 'fido2' (default, USB keys through fido2-tools) or 'browser' (experimental: a real Chrome, Edge, Chromium, Brave or Vivaldi window opens for the request, with a throwaway profile, and shows its own dialog, including the QR code for a passkey on a phone; sign-in only, passkeys are registered in a browser).",
+          "choices": [
+            "fido2",
+            "browser"
+          ]
+        },
+        {
+          "path": "webauthn.browserPath",
+          "type": "string",
+          "default": "",
+          "description": "Browser for auth.webauthn.backend 'browser': an absolute path or a command on PATH. Empty (default) = the first of google-chrome-stable, google-chrome, microsoft-edge-stable, microsoft-edge, chromium, chromium-browser, brave-browser, vivaldi-stable, vivaldi found on PATH."
+        },
+        {
+          "path": "webauthn.extraOrigins",
+          "type": "array",
+          "default": [],
+          "description": "Extra sign-in origins allowed to use hardware security keys, in addition to the built-in Microsoft login origins (https://login.microsoftonline.com, https://login.microsoft.com, https://login.live.com). Add your federated IdP origin if the FIDO2 prompt happens off the Microsoft hosts. Exact https origins only: scheme, host and, where the IdP is not on 443, its port (e.g. 'https://sso.example.com' or 'https://sso.example.com:8443'). Wildcards, paths and http entries are ignored."
+        },
+        {
           "path": "reauthRecovery.enabled",
           "type": "boolean",
           "default": false,
@@ -1121,6 +1452,48 @@
           "type": "boolean",
           "default": false,
           "description": "Show a PIN dialog for smartcard / PKCS#11 client certificates on Linux (issue #2639); off by default. Has no effect on macOS or Windows, which provide native PIN prompts."
+        },
+        {
+          "path": "clientCertificate.path",
+          "type": "string",
+          "default": "",
+          "description": "Custom Client Certs for corporate authentication (certificate must be in pkcs12 format)"
+        },
+        {
+          "path": "clientCertificate.password",
+          "type": "string",
+          "default": "",
+          "description": "Custom Client Certs password for corporate authentication (certificate must be in pkcs12 format)"
+        },
+        {
+          "path": "serverWhitelist",
+          "type": "string",
+          "default": "*",
+          "description": "Set auth-server-whitelist value"
+        },
+        {
+          "path": "basic.user",
+          "type": "string",
+          "default": "",
+          "description": "User to use for SSO basic auth."
+        },
+        {
+          "path": "basic.passwordCommand",
+          "type": "string",
+          "default": "",
+          "description": "Command to execute to retrieve password for SSO basic auth."
+        },
+        {
+          "path": "basic.hosts",
+          "type": "array",
+          "default": [],
+          "description": "Hostnames (or parent domains) allowed to receive the basic auth credentials or the login dialog, for example your ADFS host. Empty answers any HTTPS server that asks. Proxy challenges are always answered, and cleartext HTTP servers never are."
+        },
+        {
+          "path": "customCACertificateFingerprints",
+          "type": "array",
+          "default": [],
+          "description": "Array of custom CA Certs Fingerprints to allow SSL unrecognized signer or self signed certificate"
         },
         {
           "path": "webLogin.user",
@@ -1220,7 +1593,7 @@
           "path": "disableWhileFocused",
           "type": "array",
           "default": [],
-          "description": "Array of global shortcuts to disable while the app is in focus. See https://www.electronjs.org/docs/latest/api/accelerator for available accelerators to use"
+          "description": "Array of global shortcuts to disable while the app is in focus. See https://www.electronjs.org/docs/latest/tutorial/keyboard-shortcuts#accelerators for available accelerators to use"
         }
       ]
     },
@@ -1238,6 +1611,372 @@
           "type": "boolean|object",
           "default": null,
           "description": "Flag to clear storage data. Expects an object of the type https://www.electronjs.org/docs/latest/api/session#sesclearstoragedataoptions"
+        }
+      ]
+    },
+    {
+      "name": "customBackground",
+      "type": "object",
+      "default": {
+        "enabled": false,
+        "serviceBaseUrl": "http://localhost",
+        "configFetchInterval": 0
+      },
+      "description": "Custom background image configuration. Replaces the deprecated isCustomBackgroundEnabled, customBGServiceBaseUrl and customBGServiceConfigFetchInterval options.",
+      "applyMode": "restart",
+      "fields": [
+        {
+          "path": "enabled",
+          "type": "boolean",
+          "default": false,
+          "description": "A flag indicates whether to enable custom background or not"
+        },
+        {
+          "path": "serviceBaseUrl",
+          "type": "string",
+          "default": "http://localhost",
+          "description": "Base URL of the server which provides custom background images"
+        },
+        {
+          "path": "configFetchInterval",
+          "type": "number",
+          "default": 0,
+          "description": "A numeric value in seconds as poll interval to download background service config download"
+        }
+      ]
+    },
+    {
+      "name": "urlHandling",
+      "type": "object",
+      "default": {
+        "defaultHandler": "",
+        "meetupJoinRegEx": "^https://teams\\.(?:microsoft\\.com|live\\.com|cloud\\.microsoft)/(v2/\\?meetingjoin=|meet/|l/(?:app|call|channel|chat|entity|file|meet(?:ing|up-join)|message|task|team)/)",
+        "openMeetupJoinInApp": true
+      },
+      "description": "How the app decides which URLs it opens itself and which it hands to the desktop. Replaces the deprecated defaultURLHandler, meetupJoinRegEx and onNewWindowOpenMeetupJoinUrlInApp options.",
+      "applyMode": "restart",
+      "fields": [
+        {
+          "path": "defaultHandler",
+          "type": "string",
+          "default": "",
+          "description": "Default application to be used to open the HTTP URLs"
+        },
+        {
+          "path": "meetupJoinRegEx",
+          "type": "string",
+          "default": "^https://teams\\.(?:microsoft\\.com|live\\.com|cloud\\.microsoft)/(v2/\\?meetingjoin=|meet/|l/(?:app|call|channel|chat|entity|file|meet(?:ing|up-join)|message|task|team)/)",
+          "description": "Regex for Teams meetup-join and related links"
+        },
+        {
+          "path": "openMeetupJoinInApp",
+          "type": "boolean",
+          "default": true,
+          "description": "Open meetupJoinRegEx URLs in the app instead of the default browser"
+        }
+      ]
+    },
+    {
+      "name": "incomingCalls",
+      "type": "object",
+      "default": {
+        "toast": false,
+        "command": null,
+        "commandArgs": []
+      },
+      "description": "Incoming call notification and external command configuration. Replaces the deprecated enableIncomingCallToast, incomingCallCommand and incomingCallCommandArgs options.",
+      "applyMode": "restart",
+      "fields": [
+        {
+          "path": "toast",
+          "type": "boolean",
+          "default": false,
+          "description": "Enable incoming call toast"
+        },
+        {
+          "path": "command",
+          "type": "string",
+          "default": null,
+          "description": "Command to execute on an incoming call. (caution: \"~\" in path is not supported)"
+        },
+        {
+          "path": "commandArgs",
+          "type": "array",
+          "default": [],
+          "description": "Arguments for the incoming call command."
+        }
+      ]
+    },
+    {
+      "name": "appearance",
+      "type": "object",
+      "default": {
+        "cssName": "",
+        "cssLocation": "",
+        "followSystemTheme": false
+      },
+      "description": "Custom CSS and theme configuration. Replaces the deprecated customCSSName, customCSSLocation and followSystemTheme options.",
+      "applyMode": "restart",
+      "fields": [
+        {
+          "path": "cssName",
+          "type": "string",
+          "default": "",
+          "description": "Packaged CSS theme name (compactDark, compactLight, tweaks, condensedDark, condensedLight), or custom:<id> for a discovered user theme. An empty name uses appearance.cssLocation when configured."
+        },
+        {
+          "path": "cssLocation",
+          "type": "string",
+          "default": "",
+          "description": "custom CSS styles file location"
+        },
+        {
+          "path": "followSystemTheme",
+          "type": "boolean",
+          "default": false,
+          "description": "Follow the operating-system dark/light theme preference. Default is false; set true to drive Teams's theme from the OS preference."
+        }
+      ]
+    },
+    {
+      "name": "platform",
+      "type": "object",
+      "default": {
+        "chromeUserAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/<version> Safari/537.36",
+        "emulateWindowsChromium": false,
+        "spellCheckerLanguages": [],
+        "disableTimestampOnCopy": false,
+        "disableUrlPreviews": false
+      },
+      "description": "Platform emulation and OS integration configuration. Replaces the deprecated chromeUserAgent, emulateWinChromiumPlatform, spellCheckerLanguages and disableTimestampOnCopy options.",
+      "applyMode": "restart",
+      "fields": [
+        {
+          "path": "chromeUserAgent",
+          "type": "string",
+          "default": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/<version> Safari/537.36",
+          "description": "Google Chrome User Agent"
+        },
+        {
+          "path": "emulateWindowsChromium",
+          "type": "boolean",
+          "default": false,
+          "description": "Use windows platform information in chromium. This is helpful if MFA app does not support Linux."
+        },
+        {
+          "path": "spellCheckerLanguages",
+          "type": "array",
+          "default": [],
+          "description": "Array of languages to use with Electron's spell checker (experimental)"
+        },
+        {
+          "path": "disableTimestampOnCopy",
+          "type": "boolean",
+          "default": false,
+          "description": "Controls whether timestamps are included when copying messages in chats"
+        },
+        {
+          "path": "disableUrlPreviews",
+          "type": "boolean",
+          "default": false,
+          "description": "Keep pasted links as plain URLs: block the Teams URL preview lookup that replaces them with the page title and adds a preview card"
+        }
+      ]
+    },
+    {
+      "name": "app",
+      "type": "object",
+      "default": {
+        "title": "Microsoft Teams",
+        "url": "https://teams.cloud.microsoft",
+        "partition": "persist:teams-4-linux"
+      },
+      "description": "Core application identity and the Teams URL it loads. Replaces the deprecated appTitle, url and partition options.",
+      "applyMode": "restart",
+      "fields": [
+        {
+          "path": "title",
+          "type": "string",
+          "default": "Microsoft Teams",
+          "description": "Replaces 'Microsoft Teams' in the window title (when changed from the default) and is used as the tray tooltip"
+        },
+        {
+          "path": "url",
+          "type": "string",
+          "default": "https://teams.cloud.microsoft",
+          "description": "Microsoft Teams URL"
+        },
+        {
+          "path": "partition",
+          "type": "string",
+          "default": "persist:teams-4-linux",
+          "description": "BrowserWindow webpreferences partition"
+        }
+      ]
+    },
+    {
+      "name": "window",
+      "type": "object",
+      "default": {
+        "frame": true,
+        "titleBar": "system",
+        "menubar": "auto",
+        "minimized": false,
+        "closeOnCross": false,
+        "minimizeOnClose": false,
+        "alwaysOnTop": true,
+        "class": null
+      },
+      "description": "Main window geometry, decoration and close behaviour. Replaces the deprecated frame, menubar, minimized, closeAppOnCross, minimizeOnClose, alwaysOnTop and class options.",
+      "applyMode": "restart",
+      "fields": [
+        {
+          "path": "frame",
+          "type": "boolean",
+          "default": true,
+          "description": "Specify false to create a Frameless Window. Default is true"
+        },
+        {
+          "path": "titleBar",
+          "type": "string",
+          "default": "system",
+          "description": "Title bar style. \"system\" uses the desktop's title bar; \"integrated\" hides it and draws the window controls over the Teams top bar, like the official Windows client (Linux and Windows; ignored on macOS and when frame is false)",
+          "choices": [
+            "system",
+            "integrated"
+          ]
+        },
+        {
+          "path": "menubar",
+          "type": "string",
+          "default": "auto",
+          "description": "A value controls the menu bar behaviour",
+          "choices": [
+            "auto",
+            "visible",
+            "hidden"
+          ]
+        },
+        {
+          "path": "minimized",
+          "type": "boolean",
+          "default": false,
+          "description": "Start the application minimized"
+        },
+        {
+          "path": "closeOnCross",
+          "type": "boolean",
+          "default": false,
+          "description": "Close the app when clicking the close (X) cross"
+        },
+        {
+          "path": "minimizeOnClose",
+          "type": "boolean",
+          "default": false,
+          "description": "Minimize the window when clicking the close (X) cross instead of hiding it to the tray (ignored when closeAppOnCross is true)"
+        },
+        {
+          "path": "alwaysOnTop",
+          "type": "boolean",
+          "default": true,
+          "description": "Keep the pop-out window always on top of other windows."
+        },
+        {
+          "path": "class",
+          "type": "string",
+          "default": null,
+          "description": "A custom value for the WM_CLASS property"
+        }
+      ]
+    },
+    {
+      "name": "tray",
+      "type": "object",
+      "default": {
+        "enabled": true,
+        "icon": "",
+        "iconType": "default",
+        "useMutationTitleLogic": true
+      },
+      "description": "Tray icon configuration. Replaces the deprecated trayIconEnabled, appIcon, appIconType and useMutationTitleLogic options.",
+      "applyMode": "restart",
+      "fields": [
+        {
+          "path": "enabled",
+          "type": "boolean",
+          "default": true,
+          "description": "Enable tray icon"
+        },
+        {
+          "path": "icon",
+          "type": "string",
+          "default": "",
+          "description": "Custom app icon (PNG) for the tray, the window icon on Windows and Linux, and the dock on macOS. Also settable from the App Icon menu, which on Linux can also copy it into the user icon theme (~/.local/share/icons) so the taskbar and launcher follow; those files outlive the package and are not written under Snap or Flatpak"
+        },
+        {
+          "path": "iconType",
+          "type": "string",
+          "default": "default",
+          "description": "Type of tray icon to be used",
+          "choices": [
+            "default",
+            "light",
+            "dark"
+          ]
+        },
+        {
+          "path": "useMutationTitleLogic",
+          "type": "boolean",
+          "default": true,
+          "description": "Use MutationObserver to update counter from title"
+        }
+      ]
+    },
+    {
+      "name": "performance",
+      "type": "object",
+      "default": {
+        "disableGpu": false,
+        "electronCLIFlags": []
+      },
+      "description": "GPU and Chromium startup flag configuration. Replaces the deprecated disableGpu and electronCLIFlags options.",
+      "applyMode": "restart",
+      "fields": [
+        {
+          "path": "disableGpu",
+          "type": "boolean",
+          "default": false,
+          "description": "A flag to disable GPU and hardware acceleration (can be useful if the window remains blank)"
+        },
+        {
+          "path": "electronCLIFlags",
+          "type": "array",
+          "default": [],
+          "description": "Electron CLI flags"
+        }
+      ]
+    },
+    {
+      "name": "development",
+      "type": "object",
+      "default": {
+        "webDebug": false,
+        "watchConfigFile": false
+      },
+      "description": "Debugging and development aids. Replaces the deprecated webDebug and watchConfigFile options.",
+      "applyMode": "restart",
+      "fields": [
+        {
+          "path": "webDebug",
+          "type": "boolean",
+          "default": false,
+          "description": "Enable debug at start"
+        },
+        {
+          "path": "watchConfigFile",
+          "type": "boolean",
+          "default": false,
+          "description": "Watch for changes in the config file and reload the app"
         }
       ]
     }
