@@ -136,6 +136,7 @@ source the nested name wins.
 | `app.partition` | `string` | `"persist:teams-4-linux"` | BrowserWindow webpreferences partition |
 | `partition` | `string` | `"persist:teams-4-linux"` | Deprecated, use `app.partition` |
 | `polishTranslateLanguages` | `array` | `["English", "中文"]` | Target languages offered in the compose-box Polish menu's Translate submenu. |
+| `disableTypingIndicator` | `boolean` | `false` | Stop Teams from telling other people that you are typing. You still see when others type. See `app/typingIndicatorBlocker/README.md`. |
 
 ### Window & UI Behavior
 

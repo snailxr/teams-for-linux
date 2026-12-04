@@ -211,6 +211,16 @@ class GraphApiClient {
     return await this.makeRequest('/me');
   }
 
+  /**
+   * List the user's chats with each chat's read viewpoint and last-message
+   * preview, so callers can compute unread. Raw passthrough — unread filtering
+   * is done by the caller (bridge unreadFromChats). Needs Chat.Read(Basic).
+   */
+  async getChatsWithPreview(top = 50) {
+    logger.debug('[GRAPH_API] Listing chats with preview');
+    return await this.makeRequest(`/me/chats?$expand=lastMessagePreview&$top=${Number(top) || 50}`);
+  }
+
   /** Get calendar events with optional OData query options (top, select, filter, etc.) */
   async getCalendarEvents(options = {}) {
     logger.debug('[GRAPH_API] Getting calendar events', options);

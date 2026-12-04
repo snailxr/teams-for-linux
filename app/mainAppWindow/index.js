@@ -24,6 +24,7 @@ const BrowserWindowManager = require("../mainAppWindow/browserWindowManager");
 const deepLinkRouter = require("./deepLinkRouter");
 const { DeferredDeepLink } = require("./deferredDeepLink");
 const { resolveLaunchUrl } = require("./protocolLink");
+const typingIndicatorBlocker = require("../typingIndicatorBlocker");
 const os = require("node:os");
 const path = require("node:path");
 const { installProfileWindowOpenHandler } = require("./profileWindowOpenPolicy");
@@ -683,6 +684,10 @@ exports.onAppReady = async function onAppReady(configGroup, customBackground, sh
   window = await browserWindowManager.createWindow();
   streamSelector = new StreamSelector(window);
 
+  // Custom feature (opt-in via TFL_BRIDGE=1): localhost HTTP bridge that lets
+  // Claude Code read the open conversation / write a draft. No-op otherwise.
+  require("../teamsBridge").start(window.webContents);
+
   // Restrict WebRTC ICE candidate gathering to the interface with the default
   // route, preventing secondary interfaces (e.g. an ethernet adapter with no
   // internet gateway) from being advertised, which causes asymmetric STUN
@@ -1151,6 +1156,11 @@ function isMicrosoftTelemetryHost(url) {
 function onBeforeRequestHandler(details, callback) {
   if (isMicrosoftTelemetryHost(details.url)
     || (config.platform?.disableUrlPreviews && isUrlPreviewRequest(details.url))) {
+    callback({ cancel: true });
+    return;
+  }
+
+  if (config.disableTypingIndicator && typingIndicatorBlocker.shouldBlock(details)) {
     callback({ cancel: true });
     return;
   }

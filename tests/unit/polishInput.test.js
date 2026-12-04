@@ -4,6 +4,8 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert');
 
 const { parsePolishDirective, buildActionRequirement, combineRequirements } = require('../../app/browser/tools/polishInput');
+const { mergeActionRequirements } = require('../../app/browser/tools/polishInput');
+const { buildPrompt, DEFAULT_INSTRUCTION } = require('../../app/polishInput');
 
 describe('parsePolishDirective', () => {
   it('returns the whole text and empty requirement when there is no directive', () => {
@@ -95,5 +97,61 @@ describe('combineRequirements', () => {
 
   it('trims each part and drops blank ones', () => {
     assert.strictEqual(combineRequirements('  formal  ', '   '), 'formal');
+  });
+});
+
+describe('mergeActionRequirements', () => {
+  it('returns the built-in requirements when there are no overrides', () => {
+    assert.strictEqual(mergeActionRequirements(undefined).formal, 'rewrite in a formal, professional tone');
+  });
+
+  it('applies an override and leaves the other actions alone', () => {
+    const m = mergeActionRequirements({ formal: '  写得更正式一些  ' });
+    assert.strictEqual(m.formal, '写得更正式一些');
+    assert.strictEqual(m.friendly, 'rewrite in a warm, friendly tone');
+  });
+
+  it('ignores blank, non-string and unknown-action overrides', () => {
+    const m = mergeActionRequirements({ formal: '   ', friendly: 42, bogus: 'x' });
+    assert.strictEqual(m.formal, 'rewrite in a formal, professional tone');
+    assert.strictEqual(m.friendly, 'rewrite in a warm, friendly tone');
+    assert.ok(!('bogus' in m));
+  });
+
+  it('feeds buildActionRequirement, including the {language} placeholder', () => {
+    const m = mergeActionRequirements({
+      shorter: 'cut it in half',
+      translate: 'translate into {language}, keeping the tone',
+    });
+    assert.strictEqual(buildActionRequirement('shorter', null, m), 'cut it in half');
+    assert.strictEqual(
+      buildActionRequirement('translate', '中文', m),
+      'translate into 中文, keeping the tone',
+    );
+  });
+});
+
+describe('polish buildPrompt', () => {
+  it('uses the built-in instruction and appends the HTML rule and message', () => {
+    const p = buildPrompt('hello', '');
+    assert.ok(p.startsWith(DEFAULT_INSTRUCTION));
+    assert.ok(p.includes('ONLY these tags'));
+    assert.ok(p.endsWith('Message:\nhello'));
+  });
+
+  it('replaces only the instruction when an override is configured', () => {
+    const p = buildPrompt('hello', '', 'Rewrite as a haiku');
+    assert.ok(p.startsWith('Rewrite as a haiku '));
+    assert.ok(!p.includes(DEFAULT_INSTRUCTION));
+    assert.ok(p.includes('ONLY these tags'), 'HTML rule stays enforced');
+  });
+
+  it('falls back to the built-in instruction for a blank override', () => {
+    assert.ok(buildPrompt('hello', '', '   ').startsWith(DEFAULT_INSTRUCTION));
+  });
+
+  it('still appends the requirement after the HTML rule', () => {
+    const p = buildPrompt('hello', 'translate into 中文', 'Rewrite as a haiku');
+    assert.ok(p.includes('Extra instruction for this rewrite: translate into 中文.'));
   });
 });

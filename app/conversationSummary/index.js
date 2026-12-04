@@ -26,38 +26,45 @@ function stripReplyPreamble(text) {
   return text.replace(REPLY_PREAMBLE, "").trim();
 }
 
+// Task instructions, overridable via the `aiPrompts.reply` / `aiPrompts.summary`
+// config options. HTML_RULE is appended by buildPrompt either way.
+const DEFAULT_REPLY_INSTRUCTION =
+  "You are helping the user reply in a Microsoft Teams chat. Read the " +
+  "conversation below (oldest first) and write the reply the user should " +
+  "send to the latest message. Keep it natural, concise, and in the same " +
+  "language as the conversation. Output ONLY the reply message itself, " +
+  "exactly as it should appear in the chat box — no lead-in, no commentary " +
+  "about what you are doing (e.g. do NOT write \"I'll draft a reply...\"), " +
+  "and no surrounding quotes.";
+
+const DEFAULT_SUMMARY_INSTRUCTION =
+  "Summarize the following Microsoft Teams conversation (oldest first). " +
+  "Structure the output under these three sections, each introduced by a " +
+  "bold header on its own line using the <b> tag: <b>Summary</b> (a concise " +
+  "summary of the key points), <b>Decisions</b> (decisions reached, or " +
+  "\"None\" if there were none), and <b>Action items / open questions</b> " +
+  "(any follow-ups or unanswered questions). Use <br> between sections and " +
+  "<ul>/<li> for lists.";
+
 // Build the one-shot prompt for `claude -p`. `messages` is [{author,text}]
-// oldest-first; `prompt` is optional steering text typed in the compose box.
-function buildPrompt(mode, messages, prompt) {
+// oldest-first; `prompt` is optional steering text typed in the compose box;
+// `prompts` is the `aiPrompts` config object (per-mode instruction override).
+function buildPrompt(mode, messages, prompt, prompts) {
   const transcript = messages
     .map((m) => `${m.author || "Unknown"}: ${m.text}`)
     .join("\n");
   const steer = prompt ? `\n\nUser instruction: ${prompt}` : "";
-  if (mode === "reply") {
-    return (
-      "You are helping the user reply in a Microsoft Teams chat. Read the " +
-      "conversation below (oldest first) and write the reply the user should " +
-      "send to the latest message. Keep it natural, concise, and in the same " +
-      "language as the conversation. Output ONLY the reply message itself, " +
-      "exactly as it should appear in the chat box — no lead-in, no commentary " +
-      "about what you are doing (e.g. do NOT write \"I'll draft a reply...\"), " +
-      `and no surrounding quotes. ${HTML_RULE}${steer}\n\nConversation:\n${transcript}`
-    );
-  }
-  return (
-    "Summarize the following Microsoft Teams conversation (oldest first). " +
-    "Structure the output under these three sections, each introduced by a " +
-    "bold header on its own line using the <b> tag: <b>Summary</b> (a concise " +
-    "summary of the key points), <b>Decisions</b> (decisions reached, or " +
-    "\"None\" if there were none), and <b>Action items / open questions</b> " +
-    "(any follow-ups or unanswered questions). Use <br> between sections and " +
-    `<ul>/<li> for lists. ${HTML_RULE}${steer}\n\nConversation:\n${transcript}`
-  );
+  const override = String(prompts?.[mode] || "").trim();
+  const task =
+    override ||
+    (mode === "reply" ? DEFAULT_REPLY_INSTRUCTION : DEFAULT_SUMMARY_INSTRUCTION);
+  return `${task} ${HTML_RULE}${steer}\n\nConversation:\n${transcript}`;
 }
 
 // Register the main-process handler: conversation messages -> claude -p ->
 // summary or drafted reply (minimal HTML).
-function registerConversationSummary() {
+function registerConversationSummary(config) {
+  const prompts = config?.aiPrompts;
   ipcMain.handle("conversation-assist", async (_event, payload) => {
     const mode = payload?.mode;
     if (!MODES.has(mode)) {
@@ -100,7 +107,7 @@ function registerConversationSummary() {
     }
 
     try {
-      const out = await runClaude(buildPrompt(mode, messages, prompt), {
+      const out = await runClaude(buildPrompt(mode, messages, prompt, prompts), {
         timeoutMs: CLAUDE_TIMEOUT_MS,
       });
       return mode === "reply" ? stripReplyPreamble(out) : out;
@@ -117,4 +124,6 @@ module.exports = {
   buildPrompt,
   stripReplyPreamble,
   CLAUDE_TIMEOUT_MS,
+  DEFAULT_REPLY_INSTRUCTION,
+  DEFAULT_SUMMARY_INSTRUCTION,
 };

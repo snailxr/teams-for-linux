@@ -3,7 +3,12 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 
-const { buildPrompt, stripReplyPreamble } = require('../../app/conversationSummary');
+const {
+  buildPrompt,
+  stripReplyPreamble,
+  DEFAULT_SUMMARY_INSTRUCTION,
+  DEFAULT_REPLY_INSTRUCTION,
+} = require('../../app/conversationSummary');
 
 describe('buildPrompt', () => {
   const msgs = [
@@ -40,6 +45,24 @@ describe('buildPrompt', () => {
   it('falls back to Unknown author label', () => {
     const p = buildPrompt('summary', [{ author: '', text: 'hi' }], '');
     assert.ok(p.includes('Unknown: hi'));
+  });
+
+  it('replaces only the instruction when aiPrompts overrides the mode', () => {
+    const p = buildPrompt('summary', msgs, '', { summary: 'List every date mentioned' });
+    assert.ok(p.startsWith('List every date mentioned '));
+    assert.ok(!p.includes(DEFAULT_SUMMARY_INSTRUCTION));
+    assert.ok(p.includes('ONLY these tags'), 'HTML rule stays enforced');
+    assert.ok(p.endsWith('Alice: when is the release?\nBob: friday'));
+  });
+
+  it('uses the mode-matching override only', () => {
+    const p = buildPrompt('reply', msgs, '', { summary: 'List every date mentioned' });
+    assert.ok(p.startsWith(DEFAULT_REPLY_INSTRUCTION));
+  });
+
+  it('falls back to the built-in instruction for a blank override', () => {
+    const p = buildPrompt('reply', msgs, '', { reply: '  ' });
+    assert.ok(p.startsWith(DEFAULT_REPLY_INSTRUCTION));
   });
 });
 

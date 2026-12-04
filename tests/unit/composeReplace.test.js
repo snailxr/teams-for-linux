@@ -7,6 +7,9 @@ const {
   appendSafeHtml,
   htmlToPlain,
   isSendOrPostButton,
+  findVisibleCompose,
+  findVisibleComposes,
+  findAnchorForCompose,
 } = require('../../app/browser/tools/_composeReplace');
 
 // Minimal stand-in for a button: only the accessors isSendOrPostButton reads.
@@ -155,5 +158,100 @@ describe('htmlToPlain', () => {
 
   it('strips tags and collapses excess blank lines', () => {
     assert.strictEqual(htmlToPlain('<b>Summary</b><br><br><br>done'), 'Summary\n\ndone');
+  });
+});
+
+
+// --- anchor selection ---------------------------------------------------
+// A channel Posts view holds several composers at once: the open "new post"
+// box plus any inline thread replies, all laid out. The fakes below model that.
+// `rects: 0` stands for display:none / detached (getClientRects() empty).
+function fakeEl({ rects = 1, aria, title, text, children = [], parent } = {}) {
+  const el = {
+    getClientRects: () => new Array(rects).fill({}),
+    getAttribute: (n) => (n === 'aria-label' ? aria ?? null : null),
+    title: title || '',
+    textContent: text || '',
+    children,
+    parentElement: parent ?? null,
+    querySelectorAll: () => children,
+  };
+  for (const c of children) c.parentElement = el;
+  return el;
+}
+
+// Minimal document: maps each selector to the nodes it matches, in DOM order.
+function fakeDoc(matches) {
+  return { querySelectorAll: (sel) => matches[sel] || [] };
+}
+
+const COMPOSE_SELS = ['div[id^="new-message-"]', '.ck-editor__editable'];
+
+describe('findVisibleComposes', () => {
+  it('returns EVERY open composer, not just the first', () => {
+    const reply = fakeEl();
+    const newPost = fakeEl();
+    const doc = fakeDoc({ 'div[id^="new-message-"]': [reply, newPost] });
+    assert.deepStrictEqual(findVisibleComposes(COMPOSE_SELS, doc), [reply, newPost]);
+  });
+
+  it('skips a composer Teams left mounted but not laid out', () => {
+    const shown = fakeEl();
+    const doc = fakeDoc({ 'div[id^="new-message-"]': [fakeEl({ rects: 0 }), shown] });
+    assert.deepStrictEqual(findVisibleComposes(COMPOSE_SELS, doc), [shown]);
+  });
+
+  it('falls through to the next selector when the first matches nothing visible', () => {
+    const shown = fakeEl();
+    const doc = fakeDoc({
+      'div[id^="new-message-"]': [fakeEl({ rects: 0 })],
+      '.ck-editor__editable': [shown],
+    });
+    assert.deepStrictEqual(findVisibleComposes(COMPOSE_SELS, doc), [shown]);
+  });
+
+  it('returns [] when nothing matches', () => {
+    assert.deepStrictEqual(findVisibleComposes(COMPOSE_SELS, fakeDoc({})), []);
+    assert.strictEqual(findVisibleCompose(COMPOSE_SELS, fakeDoc({})), null);
+  });
+});
+
+describe('findAnchorForCompose', () => {
+  it('anchors a channel composer to its own Post button', () => {
+    const post = fakeEl({ text: 'Post' });
+    const bar = fakeEl({ children: [fakeEl({ text: 'Bold' }), post] });
+    assert.strictEqual(findAnchorForCompose(fakeEl({ parent: bar })), post);
+  });
+
+  it('anchors a chat composer to its own Send button', () => {
+    const send = fakeEl({ aria: 'Send (Ctrl+Enter)' });
+    const bar = fakeEl({ children: [send] });
+    assert.strictEqual(findAnchorForCompose(fakeEl({ parent: bar })), send);
+  });
+
+  // The bug this replaced: a reply composer's Send button, matched
+  // document-wide, stole the anchor from the new-post composer next to it.
+  it('never reaches a sibling composer\'s send button', () => {
+    const replySend = fakeEl({ aria: 'Send (Ctrl+Enter)' });
+    fakeEl({ children: [fakeEl({ parent: null }), replySend] }); // separate subtree
+    const postBtn = fakeEl({ text: 'Post' });
+    const newPostBar = fakeEl({ children: [postBtn] });
+    assert.strictEqual(findAnchorForCompose(fakeEl({ parent: newPostBar })), postBtn);
+  });
+
+  it('ignores a Send/Post button that is not laid out', () => {
+    const bar = fakeEl({ children: [fakeEl({ rects: 0, text: 'Post' })] });
+    assert.strictEqual(findAnchorForCompose(fakeEl({ parent: bar })), null);
+  });
+
+  it('gives up rather than walking out to unrelated chrome', () => {
+    let node = fakeEl({ children: [fakeEl({ text: 'Post' })] });
+    for (let i = 0; i < 12; i++) node = fakeEl({ children: [node] });
+    const compose = fakeEl({ parent: fakeEl() });
+    assert.strictEqual(findAnchorForCompose(compose), null);
+  });
+
+  it('handles a composer with no parent', () => {
+    assert.strictEqual(findAnchorForCompose(null), null);
   });
 });

@@ -16,14 +16,22 @@
  * would not sync CKEditor's model).
  */
 
-const { composeReplace, findSendAnchor } = require("./_composeReplace");
+const {
+  composeReplace,
+  findVisibleCompose,
+  findVisibleComposes,
+  findAnchorForCompose,
+} = require("./_composeReplace");
 
 const LOG_PREFIX = "[POLISH_INPUT]";
-const BUTTON_ID = "tfl-polish-button";
 const STYLES_ID = "tfl-polish-styles";
-const GROUP_ID = "tfl-polish-group";
-const CARET_ID = "tfl-polish-caret";
-const MENU_ID = "tfl-polish-menu";
+// Classes, not ids: a channel Posts view can have several composers open at
+// once (the new-post box plus any inline thread replies) and each gets its own
+// group, so nothing here can be unique in the document.
+const BUTTON_CLASS = "tfl-polish-button";
+const GROUP_CLASS = "tfl-polish-group";
+const CARET_CLASS = "tfl-polish-caret";
+const MENU_CLASS = "tfl-polish-menu";
 
 // Most-specific first; mirrors the customStickers compose cascade.
 const COMPOSE_SELECTORS = [
@@ -35,13 +43,6 @@ const COMPOSE_SELECTORS = [
   ".ck-editor__editable",
 ];
 
-const SEND_SELECTORS = [
-  'button[data-tid="newMessageCommandBar-send"]',
-  'button[name="send"]',
-  'button[data-tid="sendMessageCommandButton"]',
-  'button[aria-label*="Send" i]',
-  'button[title*="Send" i]',
-];
 
 // Pull `polish:` directive lines out of the draft. The text after `polish:`
 // (on any such line) becomes the extra requirement; those lines are removed
@@ -64,12 +65,26 @@ function parsePolishDirective(raw) {
 // Map a menu action to the `requirement` string passed to the polish-text IPC
 // handler (which appends it as an extra rewrite instruction). Exported for
 // unit testing. "polish" yields "" (plain polish, no extra instruction).
+// Overridable per action via the `aiPrompts.actions` config option.
 const ACTION_REQUIREMENTS = {
   polish: "",
   formal: "rewrite in a formal, professional tone",
   friendly: "rewrite in a warm, friendly tone",
   shorter: "make it as concise as possible while keeping the meaning",
+  translate: "translate into {language}",
 };
+
+// Keep only non-empty string overrides so a stray config value can never
+// blank out an action's instruction.
+function mergeActionRequirements(overrides) {
+  const merged = { ...ACTION_REQUIREMENTS };
+  for (const [action, value] of Object.entries(overrides || {})) {
+    if (action in merged && typeof value === "string" && value.trim()) {
+      merged[action] = value.trim();
+    }
+  }
+  return merged;
+}
 
 // Merge an action requirement (from a menu click) with any `polish:` directive
 // requirement parsed from the draft, dropping empties and joining with "; ".
@@ -82,22 +97,25 @@ function combineRequirements(actionRequirement, directiveRequirement) {
     .join("; ");
 }
 
-function buildActionRequirement(action, language) {
-  if (action === "translate") {
-    const lang = String(language || "").trim();
-    if (!lang) throw new Error("translate requires a language");
-    return `translate into ${lang}`;
-  }
+function buildActionRequirement(action, language, requirements) {
+  const reqs = requirements || ACTION_REQUIREMENTS;
   if (!(action in ACTION_REQUIREMENTS)) {
     throw new Error(`Unknown action: ${action}`);
   }
-  return ACTION_REQUIREMENTS[action];
+  if (action === "translate") {
+    const lang = String(language || "").trim();
+    if (!lang) throw new Error("translate requires a language");
+    return reqs.translate.replaceAll("{language}", lang);
+  }
+  return reqs[action];
 }
 
 class PolishInput {
   #ipcRenderer = null;
   #observer = null;
+  #pendingEnsure = false;
   #languages = ["English", "中文"];
+  #actionRequirements = ACTION_REQUIREMENTS;
   #onDocClick = null;
   #onKeydown = null;
 
@@ -112,6 +130,7 @@ class PolishInput {
       this.#languages = langs.map((l) => String(l).trim()).filter(Boolean);
     }
     if (!this.#languages.length) this.#languages = ["English", "中文"];
+    this.#actionRequirements = mergeActionRequirements(config?.aiPrompts?.actions);
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", () => this.#mount(), {
         once: true,
@@ -124,10 +143,10 @@ class PolishInput {
   #mount() {
     try {
       this.#injectStyles();
-      this.#ensureButton();
+      this.#ensureButtons();
       // Teams rebuilds the compose toolbar on navigation; re-insert when gone.
       // ponytail: body-wide observer, cheap because ensureButton short-circuits when the button is present
-      this.#observer = new MutationObserver(() => this.#ensureButton());
+      this.#observer = new MutationObserver(() => this.#scheduleEnsure());
       this.#observer.observe(document.body, { childList: true, subtree: true });
       console.info(`${LOG_PREFIX} Initialized`);
     } catch (err) {
@@ -140,7 +159,7 @@ class PolishInput {
     const style = document.createElement("style");
     style.id = STYLES_ID;
     style.textContent = `
-      #${BUTTON_ID} {
+      .${BUTTON_CLASS} {
         background: transparent;
         border: none;
         cursor: pointer;
@@ -154,55 +173,63 @@ class PolishInput {
         align-items: center;
         justify-content: center;
       }
-      #${BUTTON_ID}:hover { background: rgba(127, 127, 127, 0.18); }
-      #${BUTTON_ID}:disabled { opacity: 0.6; cursor: wait; }
-      #${BUTTON_ID}.tfl-polish-error { color: #c44; }
-      #${GROUP_ID} { display: inline-flex; align-items: center; position: relative; }
-      #${CARET_ID} {
+      .${BUTTON_CLASS}:hover { background: rgba(127, 127, 127, 0.18); }
+      .${BUTTON_CLASS}:disabled { opacity: 0.6; cursor: wait; }
+      .${BUTTON_CLASS}.tfl-polish-error { color: #c44; }
+      .${GROUP_CLASS} { display: inline-flex; align-items: center; position: relative; }
+      .${CARET_CLASS} {
         background: transparent; border: none; cursor: pointer;
         font-size: 12px; padding: 4px 4px; margin: 0 2px 0 -2px;
         color: inherit; border-radius: 4px; line-height: 1;
       }
-      #${CARET_ID}:hover { background: rgba(127,127,127,0.18); }
-      #${MENU_ID} {
+      .${CARET_CLASS}:hover { background: rgba(127,127,127,0.18); }
+      .${MENU_CLASS} {
         position: fixed; background: #2b2b2b; color: #fff;
         border: 1px solid rgba(127,127,127,0.35);
         border-radius: 6px; padding: 4px; min-width: 160px; z-index: 2147483647;
         box-shadow: 0 4px 16px rgba(0,0,0,0.35);
       }
-      #${MENU_ID}[hidden] { display: none; }
-      #${MENU_ID} .tfl-polish-item {
+      .${MENU_CLASS}[hidden] { display: none; }
+      .${MENU_CLASS} .tfl-polish-item {
         display: flex; align-items: center; gap: 8px; width: 100%;
         background: transparent; border: none; color: inherit; cursor: pointer;
         font-size: 13px; text-align: left; padding: 6px 8px; border-radius: 4px;
       }
-      #${MENU_ID} .tfl-polish-item:hover { background: rgba(127,127,127,0.25); }
-      #${MENU_ID} .tfl-polish-submenu { position: relative; }
-      #${MENU_ID} .tfl-polish-sublist { padding-left: 12px; }
+      .${MENU_CLASS} .tfl-polish-item:hover { background: rgba(127,127,127,0.25); }
+      .${MENU_CLASS} .tfl-polish-submenu { position: relative; }
+      .${MENU_CLASS} .tfl-polish-sublist { padding-left: 12px; }
     `;
     document.head.appendChild(style);
   }
 
-  #findFirst(selectors) {
-    for (const selector of selectors) {
-      const el = document.querySelector(selector);
-      if (el) return el;
-    }
-    return null;
+  // Teams mutates the DOM constantly and the anchor lookup calls
+  // getClientRects(), which forces layout — coalesce so that costs at most
+  // a few layouts a second however noisy the page gets.
+  #scheduleEnsure() {
+    if (this.#pendingEnsure) return;
+    this.#pendingEnsure = true;
+    setTimeout(() => {
+      this.#pendingEnsure = false;
+      this.#ensureButtons();
+    }, 200);
   }
 
-  #ensureButton() {
-    const existing = document.getElementById(GROUP_ID);
-    if (existing?.isConnected) return;
-    const sendBtn = findSendAnchor(SEND_SELECTORS, COMPOSE_SELECTORS);
-    if (!sendBtn?.parentElement) return;
-    const group = this.#createGroup();
-    sendBtn.parentElement.insertBefore(group, sendBtn);
+  #ensureButtons() {
+    // One group per open composer, anchored inside that composer's own toolbar.
+    // Anything document-wide here picks whichever composer sorts first in the
+    // DOM — usually a thread reply scrolled out of view, not the one in front
+    // of the user.
+    for (const compose of findVisibleComposes(COMPOSE_SELECTORS)) {
+      const sendBtn = findAnchorForCompose(compose);
+      const bar = sendBtn?.parentElement;
+      if (!bar || bar.querySelector(`.${GROUP_CLASS}`)) continue;
+      bar.insertBefore(this.#createGroup(), sendBtn);
+    }
   }
 
   #createGroup() {
     const group = document.createElement("div");
-    group.id = GROUP_ID;
+    group.className = GROUP_CLASS;
     const btn = this.#createButton();
     const caret = this.#createCaret();
     const menu = this.#buildMenu();
@@ -212,7 +239,7 @@ class PolishInput {
 
   #createCaret() {
     const caret = document.createElement("button");
-    caret.id = CARET_ID;
+    caret.className = CARET_CLASS;
     caret.type = "button";
     caret.title = "More rewrite options";
     caret.setAttribute("aria-label", "More rewrite options");
@@ -221,14 +248,14 @@ class PolishInput {
     caret.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      this.#toggleMenu();
+      this.#toggleMenu(caret.closest(`.${GROUP_CLASS}`));
     });
     return caret;
   }
 
   #buildMenu() {
     const menu = document.createElement("div");
-    menu.id = MENU_ID;
+    menu.className = MENU_CLASS;
     menu.setAttribute("role", "menu");
     menu.hidden = true;
 
@@ -239,8 +266,11 @@ class PolishInput {
     ];
     for (const a of actions) {
       menu.appendChild(
-        this.#menuItem(a.label, () =>
-          this.#runAction(buildActionRequirement(a.action)),
+        this.#menuItem(a.label, (group) =>
+          this.#runAction(
+            group,
+            buildActionRequirement(a.action, null, this.#actionRequirements),
+          ),
         ),
       );
     }
@@ -255,8 +285,11 @@ class PolishInput {
     subList.className = "tfl-polish-sublist";
     for (const lang of this.#languages) {
       subList.appendChild(
-        this.#menuItem(lang, () =>
-          this.#runAction(buildActionRequirement("translate", lang)),
+        this.#menuItem(lang, (group) =>
+          this.#runAction(
+            group,
+            buildActionRequirement("translate", lang, this.#actionRequirements),
+          ),
         ),
       );
     }
@@ -273,37 +306,37 @@ class PolishInput {
     item.textContent = label;
     item.addEventListener("click", (e) => {
       e.stopPropagation();
-      this.#closeMenu();
-      onClick();
+      const group = item.closest(`.${GROUP_CLASS}`);
+      this.#closeMenus();
+      onClick(group);
     });
     return item;
   }
 
-  #runAction(requirement) {
-    const btn = document.getElementById(BUTTON_ID);
+  #runAction(group, requirement) {
+    const btn = group?.querySelector(`.${BUTTON_CLASS}`);
     if (!btn) return;
     this.#rewrite(btn, requirement).catch((err) =>
       console.error(`${LOG_PREFIX} Rewrite failed: ${err.message}`),
     );
   }
 
-  #toggleMenu() {
-    const menu = document.getElementById(MENU_ID);
+  #toggleMenu(group) {
+    const menu = group?.querySelector(`.${MENU_CLASS}`);
     if (!menu) return;
-    if (menu.hidden) this.#openMenu(menu);
-    else this.#closeMenu();
+    if (menu.hidden) this.#openMenu(group, menu);
+    else this.#closeMenus();
   }
 
-  #openMenu(menu) {
+  #openMenu(group, menu) {
+    this.#closeMenus(); // only one open at a time across all composers
     menu.hidden = false;
-    this.#positionMenu(menu);
+    this.#positionMenu(group, menu);
     this.#onDocClick = (e) => {
-      if (!document.getElementById(GROUP_ID)?.contains(e.target)) {
-        this.#closeMenu();
-      }
+      if (!group.contains(e.target)) this.#closeMenus();
     };
     this.#onKeydown = (e) => {
-      if (e.key === "Escape") this.#closeMenu();
+      if (e.key === "Escape") this.#closeMenus();
     };
     document.addEventListener("click", this.#onDocClick, true);
     document.addEventListener("keydown", this.#onKeydown, true);
@@ -314,8 +347,8 @@ class PolishInput {
   // as viewport coordinates so no ancestor `overflow: hidden` on the Teams
   // compose toolbar can clip it. Flips below the caret if there isn't room above,
   // and clamps into the viewport so it never renders off-screen.
-  #positionMenu(menu) {
-    const caret = document.getElementById(CARET_ID);
+  #positionMenu(group, menu) {
+    const caret = group.querySelector(`.${CARET_CLASS}`);
     if (!caret) return;
     const c = caret.getBoundingClientRect();
     const m = menu.getBoundingClientRect();
@@ -330,9 +363,8 @@ class PolishInput {
     menu.style.left = `${Math.round(left)}px`;
   }
 
-  #closeMenu() {
-    const menu = document.getElementById(MENU_ID);
-    if (menu) menu.hidden = true;
+  #closeMenus() {
+    for (const m of document.querySelectorAll(`.${MENU_CLASS}`)) m.hidden = true;
     if (this.#onDocClick) {
       document.removeEventListener("click", this.#onDocClick, true);
       this.#onDocClick = null;
@@ -345,7 +377,7 @@ class PolishInput {
 
   #createButton() {
     const btn = document.createElement("button");
-    btn.id = BUTTON_ID;
+    btn.className = BUTTON_CLASS;
     btn.type = "button";
     btn.title = "Polish with Claude";
     btn.setAttribute("aria-label", "Polish message with Claude");
@@ -362,9 +394,21 @@ class PolishInput {
     return btn;
   }
 
+  // The composer this button was inserted next to — walk up from the button
+  // until an ancestor contains one. With several composers open, a document
+  // lookup would read (and overwrite) the wrong draft.
+  #composeFor(btn) {
+    let node = btn.parentElement;
+    for (let i = 0; node && i < 10; i++, node = node.parentElement) {
+      const el = findVisibleCompose(COMPOSE_SELECTORS, node);
+      if (el) return el;
+    }
+    return null;
+  }
+
   async #rewrite(btn, requirement) {
     if (btn.disabled) return;
-    const compose = this.#findFirst(COMPOSE_SELECTORS);
+    const compose = this.#composeFor(btn);
     if (!compose) {
       this.#flashError(btn);
       return;
@@ -409,3 +453,4 @@ module.exports = new PolishInput();
 module.exports.parsePolishDirective = parsePolishDirective;
 module.exports.buildActionRequirement = buildActionRequirement;
 module.exports.combineRequirements = combineRequirements;
+module.exports.mergeActionRequirements = mergeActionRequirements;

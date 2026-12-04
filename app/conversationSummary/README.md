@@ -32,7 +32,26 @@ app/browser/tools/_composeReplace.js      # compose replace + appendSafeHtml ren
 ```
 
 Exported for unit tests: `buildPrompt`, `stripReplyPreamble`,
-`CLAUDE_TIMEOUT_MS` (main) and `extractMessages` (browser tool).
+`CLAUDE_TIMEOUT_MS`, `DEFAULT_SUMMARY_INSTRUCTION`,
+`DEFAULT_REPLY_INSTRUCTION` (main) and `extractMessages` (browser tool).
+
+## Configuration
+
+```json
+{
+  "aiPrompts": {
+    "summary": "Summarize this Teams conversation as three bullets: ...",
+    "reply": "Write the reply I should send, in my voice: ..."
+  }
+}
+```
+
+Each value replaces the task instruction for that mode only; unset keys keep
+`DEFAULT_SUMMARY_INSTRUCTION` / `DEFAULT_REPLY_INSTRUCTION` from `index.js`.
+The HTML-output rule, the steering prompt and the transcript are always
+appended by the code — the rule is not configurable because the popup renders
+through `appendSafeHtml`, which drops tags outside its allowlist.
+`applyMode: restart`, so a config edit takes effect on the next launch.
 
 ## Limits & timeouts
 

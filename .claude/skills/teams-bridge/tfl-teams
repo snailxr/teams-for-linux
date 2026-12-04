@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Thin client for the teams-for-linux Teams Bridge (app/teamsBridge/index.js).
+# Reads the token the app wrote at startup. Bridge must be running:
+#   TFL_BRIDGE=1 npm start   (add TFL_BRIDGE_ALLOW_SEND=1 to allow `send`)
+#
+# Usage:
+#   tfl-teams whoami           # signed-in user via Graph /me (needs graphApi.enabled)
+#   tfl-teams unread           # unread chats (Graph, needs graphApi.enabled)
+#   tfl-teams mentions         # scrape the OPEN Activity feed (bell) — open it first
+#   tfl-teams messages [N]     # print latest N messages (default 20) as JSON
+#   tfl-teams messages all     # scroll the open pane to load its whole history, then print it
+#   tfl-teams draft "text"     # drop text into the OPEN chat's compose box (you press Post)
+#   tfl-teams self "text"      # open your self-chat and SEND the message to yourself
+set -euo pipefail
+
+HOST="127.0.0.1:${TFL_BRIDGE_PORT:-8790}"
+
+# userData differs between packaged (teams-for-linux) and dev-mode Electron
+# (Electron). Honour an explicit override, else take the first that exists.
+resolve_token() {
+  if [[ -n "${TFL_BRIDGE_TOKEN_FILE:-}" ]]; then printf '%s\n' "$TFL_BRIDGE_TOKEN_FILE"; return; fi
+  local f
+  for d in teams-for-linux Electron; do
+    f="$HOME/.config/$d/teams-bridge.token"
+    [[ -r "$f" ]] && { printf '%s\n' "$f"; return; }
+  done
+  printf '%s\n' "$HOME/.config/teams-for-linux/teams-bridge.token" # for the error msg
+}
+TOKEN_FILE="$(resolve_token)"
+
+if [[ ! -r "$TOKEN_FILE" ]]; then
+  echo "token file not found/readable: $TOKEN_FILE" >&2
+  echo "is the app running with TFL_BRIDGE=1? (the app logs the token path on start)" >&2
+  exit 3
+fi
+TOKEN="$(cat "$TOKEN_FILE")"
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  whoami)
+    curl -fsS -H "x-bridge-token: $TOKEN" "http://$HOST/whoami" ;;
+  unread)
+    curl -fsS -H "x-bridge-token: $TOKEN" "http://$HOST/unread" ;;
+  mentions)
+    curl -fsS -H "x-bridge-token: $TOKEN" "http://$HOST/mentions" ;;
+  messages)
+    if [[ "${1:-}" == all ]]; then q="all=1"; else q="limit=${1:-20}"; fi
+    curl -fsS -H "x-bridge-token: $TOKEN" "http://$HOST/messages?$q" ;;
+  draft)
+    [[ $# -ge 1 ]] || { echo "usage: tfl-teams draft \"text\"" >&2; exit 2; }
+    curl -fsS -H "x-bridge-token: $TOKEN" -H 'content-type: application/json' \
+      -X POST "http://$HOST/draft" -d "$(jq -Rn --arg t "$1" '{text:$t}')" ;;
+  self)
+    [[ $# -ge 1 ]] || { echo "usage: tfl-teams self \"text\"" >&2; exit 2; }
+    curl -fsS -H "x-bridge-token: $TOKEN" -H 'content-type: application/json' \
+      -X POST "http://$HOST/self" -d "$(jq -Rn --arg t "$1" '{text:$t}')" ;;
+  *)
+    echo "usage: tfl-teams {whoami|unread|mentions|messages [N|all]|draft \"text\"|self \"text\"}" >&2; exit 2 ;;
+esac

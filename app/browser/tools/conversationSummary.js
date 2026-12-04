@@ -16,11 +16,21 @@
  * Teams re-renders the compose toolbar on navigation.
  */
 
-const { composeReplace, htmlToPlain, appendSafeHtml, findSendAnchor } = require("./_composeReplace");
+const {
+  composeReplace,
+  htmlToPlain,
+  appendSafeHtml,
+  findVisibleCompose,
+  findVisibleComposes,
+  findAnchorForCompose,
+} = require("./_composeReplace");
 
 const LOG_PREFIX = "[CONVERSATION_SUMMARY]";
-const SUMMARIZE_BTN_ID = "tfl-summarize-button";
-const REPLY_BTN_ID = "tfl-reply-button";
+// Classes, not ids: a channel Posts view can have several composers open at
+// once (the new-post box plus any inline thread replies) and each gets its own
+// pair of buttons, so nothing here can be unique in the document.
+const SUMMARIZE_BTN_CLASS = "tfl-summarize-button";
+const REPLY_BTN_CLASS = "tfl-reply-button";
 const STYLES_ID = "tfl-assist-styles";
 const POPUP_ID = "tfl-summary-popup";
 const TOAST_ID = "tfl-assist-toast";
@@ -36,13 +46,6 @@ const COMPOSE_SELECTORS = [
   ".ck-editor__editable",
 ];
 
-const SEND_SELECTORS = [
-  'button[data-tid="newMessageCommandBar-send"]',
-  'button[name="send"]',
-  'button[data-tid="sendMessageCommandButton"]',
-  'button[aria-label*="Send" i]',
-  'button[title*="Send" i]',
-];
 
 // Defensive cascade for message items / authors / bodies.
 // ponytail: starting guess — VERIFY against the live Teams DOM (Task 7); Teams
@@ -108,6 +111,7 @@ function extractMessages(items, limit = MAX_MESSAGES) {
 class ConversationSummary {
   #ipcRenderer = null;
   #observer = null;
+  #pendingEnsure = false;
 
   init(config, ipcRenderer) {
     if (!ipcRenderer) {
@@ -129,7 +133,7 @@ class ConversationSummary {
       this.#injectStyles();
       this.#ensureButtons();
       // ponytail: body-wide observer, cheap because ensureButtons short-circuits
-      this.#observer = new MutationObserver(() => this.#ensureButtons());
+      this.#observer = new MutationObserver(() => this.#scheduleEnsure());
       this.#observer.observe(document.body, { childList: true, subtree: true });
       console.info(`${LOG_PREFIX} Initialized`);
     } catch (err) {
@@ -137,32 +141,41 @@ class ConversationSummary {
     }
   }
 
-  #findFirst(selectors) {
-    for (const selector of selectors) {
-      const el = document.querySelector(selector);
-      if (el) return el;
-    }
-    return null;
+  // Teams mutates the DOM constantly and the anchor lookup calls
+  // getClientRects(), which forces layout — coalesce so that costs at most
+  // a few layouts a second however noisy the page gets.
+  #scheduleEnsure() {
+    if (this.#pendingEnsure) return;
+    this.#pendingEnsure = true;
+    setTimeout(() => {
+      this.#pendingEnsure = false;
+      this.#ensureButtons();
+    }, 200);
   }
 
   #ensureButtons() {
-    const sendBtn = findSendAnchor(SEND_SELECTORS, COMPOSE_SELECTORS);
-    if (!sendBtn?.parentElement) return;
-    if (!document.getElementById(SUMMARIZE_BTN_ID)?.isConnected) {
-      const b = this.#createButton(SUMMARIZE_BTN_ID, "📋", "Summarize conversation", () => this.#summarize());
-      sendBtn.parentElement.insertBefore(b, sendBtn);
-    }
-    if (!document.getElementById(REPLY_BTN_ID)?.isConnected) {
-      const b = this.#createButton(REPLY_BTN_ID, "💬", "Draft a reply with Claude", () => this.#reply());
-      sendBtn.parentElement.insertBefore(b, sendBtn);
+    // One pair per open composer, anchored inside that composer's own toolbar.
+    // Anything document-wide here picks whichever composer sorts first in the
+    // DOM — usually a thread reply scrolled out of view, not the one in front
+    // of the user.
+    for (const compose of findVisibleComposes(COMPOSE_SELECTORS)) {
+      const sendBtn = findAnchorForCompose(compose);
+      const bar = sendBtn?.parentElement;
+      if (!bar) continue;
+      this.#placeButton(bar, sendBtn, SUMMARIZE_BTN_CLASS, "📋", "Summarize conversation", (b) => this.#summarize(b));
+      this.#placeButton(bar, sendBtn, REPLY_BTN_CLASS, "💬", "Draft a reply with Claude", (b) => this.#reply(b));
     }
   }
 
-  #createButton(id, label, title, onClick) {
+  #placeButton(bar, sendBtn, cls, label, title, onClick) {
+    if (bar.querySelector(`.${cls}`)) return;
+    bar.insertBefore(this.#createButton(cls, label, title, onClick), sendBtn);
+  }
+
+  #createButton(cls, label, title, onClick) {
     const btn = document.createElement("button");
-    btn.id = id;
     btn.type = "button";
-    btn.className = "tfl-assist-button";
+    btn.className = `tfl-assist-button ${cls}`;
     btn.title = title;
     btn.setAttribute("aria-label", title);
     btn.textContent = label;
@@ -172,13 +185,21 @@ class ConversationSummary {
       // without this a bubbled click reaches Teams' post handler and sends.
       e.preventDefault();
       e.stopPropagation();
-      onClick().catch((err) => console.error(`${LOG_PREFIX} ${err.message}`));
+      onClick(btn).catch((err) => console.error(`${LOG_PREFIX} ${err.message}`));
     });
     return btn;
   }
 
-  #composeBox() {
-    const compose = this.#findFirst(COMPOSE_SELECTORS);
+  // The composer this button was inserted next to — walk up from the button
+  // until an ancestor contains one. With several composers open, a document
+  // lookup would read (and overwrite) the wrong draft.
+  #composeBox(btn) {
+    let compose = null;
+    let node = btn?.parentElement;
+    for (let i = 0; node && i < 10; i++, node = node.parentElement) {
+      compose = findVisibleCompose(COMPOSE_SELECTORS, node);
+      if (compose) break;
+    }
     const text = compose ? (compose.innerText ?? compose.textContent ?? "").trim() : "";
     return { compose, text };
   }
@@ -205,14 +226,13 @@ class ConversationSummary {
     return messages;
   }
 
-  async #summarize() {
+  async #summarize(btn) {
     const messages = this.#scrape();
     if (!messages.length) {
       this.#toast("No messages found to summarize");
       return;
     }
-    const { text: prompt } = this.#composeBox();
-    const btn = document.getElementById(SUMMARIZE_BTN_ID);
+    const { text: prompt } = this.#composeBox(btn);
     this.#setBusy(btn, true);
     try {
       const html = await this.#ipcRenderer.invoke("conversation-assist", {
@@ -231,18 +251,17 @@ class ConversationSummary {
     }
   }
 
-  async #reply() {
+  async #reply(btn) {
     const messages = this.#scrape();
     if (!messages.length) {
       this.#toast("No messages found");
       return;
     }
-    const { compose, text: prompt } = this.#composeBox();
+    const { compose, text: prompt } = this.#composeBox(btn);
     if (!compose) {
       this.#toast("Compose box not found");
       return;
     }
-    const btn = document.getElementById(REPLY_BTN_ID);
     this.#setBusy(btn, true);
     try {
       const html = await this.#ipcRenderer.invoke("conversation-assist", {

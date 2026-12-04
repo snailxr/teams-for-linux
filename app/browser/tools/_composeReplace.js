@@ -87,27 +87,43 @@ function isSendOrPostButton(el) {
   return /^(send|post)\b/i.test(name);
 }
 
-// Find the button to insert custom compose buttons before. Fast path: the chat
-// Send button, matched document-wide by sendSelectors. Fallback for channel
-// composers (button labelled "Post", matching none of those selectors): search
-// buttons scoped to the compose box's own ancestors, closest first, so an
-// unrelated "Posts" nav tab elsewhere in the document is never picked. The walk
-// stops at the first ancestor whose subtree holds a Send/Post button — the
-// composer footer — well short of <body>. Returns null if none found.
-function findSendAnchor(sendSelectors, composeSelectors) {
-  for (const sel of sendSelectors) {
-    const el = document.querySelector(sel);
-    if (el) return el;
-  }
-  let compose = null;
+// Teams keeps visited chats and collapsed composers mounted but not laid out,
+// and they match the same selectors. getClientRects() is empty for display:none
+// and detached nodes, and non-empty for position:fixed — which offsetParent
+// would wrongly reject. Note this means "laid out", NOT "on screen": a composer
+// scrolled out of the message list still counts. Exported for unit testing.
+function isVisible(el) {
+  return !!el && el.getClientRects?.().length > 0;
+}
+
+// Every laid-out composer, not just the first: a channel Posts view can hold an
+// open "new post" composer and any number of inline thread-reply composers at
+// the same time, and a document-wide "first match" picks whichever happens to
+// come first in DOM order. Keeps the cascade semantics — the first selector
+// that matches anything wins — so the most specific selector still decides
+// which element of a composer is returned. `root` is injectable for testing.
+function findVisibleComposes(composeSelectors, root = document) {
   for (const sel of composeSelectors) {
-    compose = document.querySelector(sel);
-    if (compose) break;
+    const found = Array.from(root.querySelectorAll(sel)).filter(isVisible);
+    if (found.length) return found;
   }
+  return [];
+}
+
+function findVisibleCompose(composeSelectors, root = document) {
+  return findVisibleComposes(composeSelectors, root)[0] || null;
+}
+
+// The Send/Post button belonging to ONE composer: walk that composer's own
+// ancestors, closest first, and stop at the first whose subtree holds one.
+// Chats label it "Send", channel composers "Post". Deliberately never queries
+// the document — with several composers open, any global lookup anchors the
+// buttons to whichever composer sorts first rather than the one they belong to.
+function findAnchorForCompose(compose, maxDepth = 10) {
   let node = compose?.parentElement;
-  for (let i = 0; node && i < 8; i++, node = node.parentElement) {
+  for (let i = 0; node && i < maxDepth; i++, node = node.parentElement) {
     const btn = Array.from(node.querySelectorAll("button")).find(
-      isSendOrPostButton,
+      (b) => isSendOrPostButton(b) && isVisible(b),
     );
     if (btn) return btn;
   }
@@ -152,6 +168,9 @@ module.exports = {
   composeReplace,
   htmlToPlain,
   appendSafeHtml,
-  findSendAnchor,
+  findVisibleCompose,
+  findVisibleComposes,
+  findAnchorForCompose,
+  isVisible,
   isSendOrPostButton,
 };

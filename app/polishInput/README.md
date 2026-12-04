@@ -35,18 +35,39 @@ app/browser/tools/_composeReplace.js  # shared compose-box replacement
 ```
 
 Exported for unit tests: `parsePolishDirective`, `buildActionRequirement`,
-`combineRequirements` (browser tool) and `buildPrompt` (main process).
+`combineRequirements`, `mergeActionRequirements` (browser tool) and
+`buildPrompt`, `DEFAULT_INSTRUCTION` (main process).
 
 ## Configuration
 
 ```json
 {
-  "polishTranslateLanguages": ["English", "中文"]
+  "polishTranslateLanguages": ["English", "中文"],
+  "aiPrompts": {
+    "polish": "Rewrite this Teams message in my voice: ...",
+    "actions": {
+      "formal": "rewrite in a formal, professional tone",
+      "friendly": "rewrite in a warm, friendly tone",
+      "shorter": "make it as concise as possible while keeping the meaning",
+      "translate": "translate into {language}"
+    }
+  }
 }
 ```
 
-Languages shown in the Translate submenu (`applyMode: restart`; falls back to
-the default when empty). Env: `TFL_CLAUDE_BIN` overrides the `claude` binary.
+`polishTranslateLanguages` — languages shown in the Translate submenu (falls
+back to the default when empty).
+
+`aiPrompts.polish` replaces the task instruction of the ✨ Polish prompt;
+`aiPrompts.actions.*` replace the extra instruction a menu action appends
+(`{language}` is substituted in `translate`). Anything unset keeps the
+built-in text — `DEFAULT_INSTRUCTION` in `index.js` and `ACTION_REQUIREMENTS`
+in the browser tool. The HTML-output rule is appended by the code and is not
+configurable: the renderer strips tags outside the `appendSafeHtml` allowlist,
+so a prompt that asks for markdown would render as literal text.
+
+Both options are `applyMode: restart` — edit `config.json`, restart, done.
+Env: `TFL_CLAUDE_BIN` overrides the `claude` binary.
 
 ## IPC Channels
 

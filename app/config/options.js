@@ -1155,6 +1155,51 @@ module.exports = {
         type: "array",
         applyMode: "restart",
       },
+      aiPrompts: {
+        default: {},
+        describe:
+          "Overrides for the prompts the compose-box AI features send to `claude -p`. Each value replaces only the task instruction — the app still appends its own HTML-output rule and the message or transcript. Unset keys keep the built-in prompt (the DEFAULT_* constants in app/polishInput/index.js and app/conversationSummary/index.js).",
+        type: "object",
+        fields: {
+          "polish": {
+            type: "string",
+            describe: "Instruction for the ✨ Polish rewrite.",
+          },
+          "summary": {
+            type: "string",
+            describe: "Instruction for 📋 Summarize.",
+          },
+          "reply": {
+            type: "string",
+            describe: "Instruction for 💬 Draft reply.",
+          },
+          "actions.formal": {
+            type: "string",
+            describe: "Extra instruction sent by the Formal menu action.",
+          },
+          "actions.friendly": {
+            type: "string",
+            describe: "Extra instruction sent by the Friendly menu action.",
+          },
+          "actions.shorter": {
+            type: "string",
+            describe: "Extra instruction sent by the Shorter menu action.",
+          },
+          "actions.translate": {
+            type: "string",
+            describe:
+              "Extra instruction sent by the Translate actions; {language} is replaced with the chosen language.",
+          },
+        },
+        applyMode: "restart",
+      },
+      disableTypingIndicator: {
+        default: false,
+        describe:
+          "Stop Teams from telling other people that you are typing. You still see when others type.",
+        type: "boolean",
+        applyMode: "restart",
+      },
       graphApi: {
         default: {
           enabled: false,

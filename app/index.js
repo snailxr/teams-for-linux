@@ -279,10 +279,10 @@ if (gotTheLock) {
   });
 
   // Register the polish-text handler (compose-box draft → claude -p → rewrite)
-  registerPolishInput();
+  registerPolishInput(config);
 
   // Register the conversation-assist handler (summarize / draft reply via claude -p)
-  registerConversationSummary();
+  registerConversationSummary(config);
 
   notificationService.initialize();
   screenSharingService.initialize();
@@ -666,6 +666,8 @@ function initializeGraphApiClient() {
   const mainWindow = mainAppWindow.getWindow();
   if (mainWindow) {
     graphApiClient.initialize(mainWindow);
+    // Let the Teams Bridge reuse this client for /whoami (no-op unless TFL_BRIDGE=1).
+    require("./teamsBridge").setGraphClient(graphApiClient);
     console.debug("[GRAPH_API] Graph API client initialized with main window");
   } else {
     console.warn("[GRAPH_API] Main window not available, Graph API client not fully initialized");

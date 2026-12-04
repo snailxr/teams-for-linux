@@ -1,7 +1,7 @@
 {
   "$generatedBy": "scripts/generateConfigDocs.js",
   "source": "app/config/options.js",
-  "optionCount": 86,
+  "optionCount": 88,
   "options": [
     {
       "name": "dbusControl",
@@ -1329,6 +1329,57 @@
         "中文"
       ],
       "description": "Target languages offered in the compose-box Polish menu's Translate submenu.",
+      "applyMode": "restart"
+    },
+    {
+      "name": "aiPrompts",
+      "type": "object",
+      "default": {},
+      "description": "Overrides for the prompts the compose-box AI features send to `claude -p`. Each value replaces only the task instruction — the app still appends its own HTML-output rule and the message or transcript. Unset keys keep the built-in prompt (the DEFAULT_* constants in app/polishInput/index.js and app/conversationSummary/index.js).",
+      "applyMode": "restart",
+      "fields": [
+        {
+          "path": "polish",
+          "type": "string",
+          "description": "Instruction for the ✨ Polish rewrite."
+        },
+        {
+          "path": "summary",
+          "type": "string",
+          "description": "Instruction for 📋 Summarize."
+        },
+        {
+          "path": "reply",
+          "type": "string",
+          "description": "Instruction for 💬 Draft reply."
+        },
+        {
+          "path": "actions.formal",
+          "type": "string",
+          "description": "Extra instruction sent by the Formal menu action."
+        },
+        {
+          "path": "actions.friendly",
+          "type": "string",
+          "description": "Extra instruction sent by the Friendly menu action."
+        },
+        {
+          "path": "actions.shorter",
+          "type": "string",
+          "description": "Extra instruction sent by the Shorter menu action."
+        },
+        {
+          "path": "actions.translate",
+          "type": "string",
+          "description": "Extra instruction sent by the Translate actions; {language} is replaced with the chosen language."
+        }
+      ]
+    },
+    {
+      "name": "disableTypingIndicator",
+      "type": "boolean",
+      "default": false,
+      "description": "Stop Teams from telling other people that you are typing. You still see when others type.",
       "applyMode": "restart"
     },
     {
